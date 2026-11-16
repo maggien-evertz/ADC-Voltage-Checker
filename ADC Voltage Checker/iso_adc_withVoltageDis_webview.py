@@ -7,6 +7,12 @@ Read ISO ADC 7 / AMC131M03 voltage data on Raspberry Pi SPI0.
 background thread polls SPI, tracks positive-going zero crossings, captures
 100-sample waveform blocks, calibrates AC RMS baselines, detects EN 50160
 power quality events. live web dashboard: 172.17.223.251:5000.
+
+Manual date/time controls are included in this file; no helper script is required.
+Clock changes use non-interactive sudo timedatectl; no password is collected.
+The account running this script needs passwordless sudo for these commands.
+Keep Flask running as a normal user.
+Only expose this unauthenticated dashboard on a trusted network.
 """
 
 from collections import deque
@@ -82,7 +88,9 @@ INTERNET_PROBES = (
 )
 TIME_SYNC_TIMEOUT = 45.0
 TIME_SYNC_COOLDOWN = 30.0
+CLOCK_CHANGE_COOLDOWN = 3.0
 SYSTEMCTL = "/usr/bin/systemctl"
+TIMEDATECTL = "/usr/bin/timedatectl"
 TIME_SYNC_TOKEN = secrets.token_urlsafe(32)
 
 LOG_FILE = Path(__file__).resolve().parent / "log.txt"
@@ -576,7 +584,7 @@ def run_clock_command(arguments):
     """Run fixed OS commands without a shell, password prompt, or unbounded wait."""
     try:
         result = subprocess.run(
-            arguments, capture_output=True, text=True, timeout=10,
+            arguments, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
             env={**os.environ, "LC_ALL": "C"},
         )
     except FileNotFoundError as exc:
@@ -591,7 +599,7 @@ def run_clock_command(arguments):
 
 def read_clock_status():
     output = run_clock_command([
-        "timedatectl", "show", "--property=NTP", "--property=NTPSynchronized",
+        TIMEDATECTL, "show", "--property=NTP", "--property=NTPSynchronized",
     ])
     properties = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
     if not {"NTP", "NTPSynchronized"}.issubset(properties):
@@ -622,14 +630,13 @@ def force_system_time_sync(stop_event):
 
     # Grant ONLY this exact restart command via sudoers; do not run Flask as root.
     try:
-        run_clock_command([
-            "sudo", "-n", SYSTEMCTL, "restart", "systemd-timesyncd.service",
-        ])
+        run_clock_admin_command(
+            ["restart", "systemd-timesyncd.service"], program=SYSTEMCTL,
+        )
     except RuntimeError as exc:
         raise RuntimeError(
-            "Cannot request an immediate NTP sync. Allow the dashboard's Linux user "
-            "to run 'sudo -n /usr/bin/systemctl restart systemd-timesyncd.service' "
-            "without a password. " + str(exc)
+            "Cannot request an immediate NTP sync. The account running this script must "
+            "be allowed to restart systemd-timesyncd via sudo. " + str(exc)
         ) from exc
 
     deadline = time.monotonic() + TIME_SYNC_TIMEOUT
@@ -637,7 +644,7 @@ def force_system_time_sync(stop_event):
     while not stop_event.is_set() and time.monotonic() < deadline:
         try:
             clock = read_clock_status()
-            report = run_clock_command(["timedatectl", "timesync-status", "--no-pager"])
+            report = run_clock_command([TIMEDATECTL, "timesync-status", "--no-pager"])
             packets = re.search(r"^\s*Packet count:\s*(\d+)\s*$", report, re.MULTILINE)
             # Restart resets timesyncd's packet counter; NTP=yes alone proves nothing.
             if (clock["NTP"] == "yes" and clock["NTPSynchronized"] == "yes" and packets
@@ -662,51 +669,166 @@ def update_network_state(shared_state, data_lock, **changes):
         shared_state["network_status"].update(changes)
 
 
+def validate_manual_datetime(value):
+    """Accept only a real calendar date and whole seconds in Pi local time."""
+    if not isinstance(value, str) or not re.fullmatch(r"20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", value):
+        raise ValueError("Use a date/time from 2000 through 2099, including seconds.")
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
+
+
+def check_clock_service_supported():
+    """Avoid changing an alternative clock service on a timesyncd-only dashboard."""
+    loaded = run_clock_command([
+        SYSTEMCTL, "show", "systemd-timesyncd.service", "--property=LoadState", "--value",
+    ]).strip()
+    if loaded != "loaded":
+        raise RuntimeError("This clock feature requires systemd-timesyncd; no clock setting was changed.")
+    services = ("chrony.service", "chronyd.service", "ntp.service", "ntpd.service", "ntpsec.service")
+    # List all service unit files: filtered queries return exit status 1 for no matches.
+    other_services = run_clock_command([
+        SYSTEMCTL, "list-unit-files", "--type=service", "--no-legend", "--no-pager",
+    ])
+    installed_services = {line.split()[0] for line in other_services.splitlines() if line.split()}
+    if installed_services.intersection(services):
+        raise RuntimeError("Another NTP service is installed. This feature supports timesyncd-only systems; no clock setting was changed.")
+
+
+def run_clock_admin_command(arguments, program=TIMEDATECTL):
+    """Use existing passwordless sudo permissions; never run Flask as root."""
+    try:
+        return run_clock_command(["sudo", "-n", program, *arguments])
+    except RuntimeError as exc:
+        raise RuntimeError(
+            "Clock command failed. The dashboard account must have passwordless sudo "
+            "permission for this command; removing its login password alone is not "
+            "sufficient. Do not run Flask as root. " + str(exc)
+        ) from exc
+
+
+def apply_clock_change(action, local_datetime=None):
+    """Change the real Pi clock without a separate helper or a command shell."""
+    if action == "set_manual":
+        if not isinstance(local_datetime, str):
+            raise ValueError("A local date/time is required.")
+        canonical = validate_manual_datetime(local_datetime.replace(" ", "T"))
+        if canonical != local_datetime:
+            raise ValueError("Expected canonical Pi local date/time including seconds.")
+        wanted = datetime.strptime(canonical, "%Y-%m-%d %H:%M:%S")
+        epoch = time.mktime(wanted.timetuple())
+        if datetime.fromtimestamp(epoch) != wanted:
+            raise ValueError("That local time does not exist in the Pi timezone (daylight-saving transition).")
+    elif action != "resume_ntp" or local_datetime is not None:
+        raise ValueError("Unsupported clock operation.")
+
+    check_clock_service_supported()
+    if action == "resume_ntp":
+        run_clock_admin_command(["set-ntp", "true"])
+        if read_clock_status()["NTP"] != "yes":
+            raise RuntimeError("Could not verify that NTP was enabled.")
+        return
+
+    run_clock_admin_command(["set-ntp", "false"])
+    if read_clock_status()["NTP"] != "no":
+        raise RuntimeError("NTP is still enabled; the requested clock change was not applied.")
+    try:
+        run_clock_admin_command(["set-time", canonical])
+        if abs((datetime.now() - wanted).total_seconds()) > 5:
+            raise RuntimeError("The resulting Pi clock did not match the requested local time.")
+    except Exception as exc:
+        raise RuntimeError(
+            "NTP was disabled, but setting/verifying the clock failed. NTP stays disabled "
+            "until Sync time is clicked. " + str(exc)
+        ) from exc
+
+
 def internet_time_worker(stop_event, data_lock, shared_state):
     """Keep network and NTP waits completely outside acquisition and Flask routes."""
     wake_event = shared_state["time_sync_request_event"]
-    force_sync = True
     while not stop_event.is_set():
-        wake_event.clear()
         with data_lock:
+            wake_event.clear()
+            command = shared_state["clock_request"]
+            shared_state["clock_request"] = None
             previous = dict(shared_state["network_status"])
         update_network_state(
             shared_state, data_lock, busy=True, phase="checking",
-            message="Checking the Pi's internet connection...", error=None,
+            message="Checking the Pi's clock and internet connection...", error=None,
         )
         try:
-            online, error = check_internet_connection()
-            update_network_state(
-                shared_state, data_lock, internet_connected=online,
-                last_checked=datetime.now().astimezone().isoformat(timespec="seconds"),
-            )
-            if not online:
-                raise RuntimeError(error)
-            if stop_event.is_set():
-                break
             clock = read_clock_status()
-            synchronized = clock["NTP"] == "yes" and clock["NTPSynchronized"] == "yes"
-            update_network_state(shared_state, data_lock, ntp_synchronized=synchronized)
-            if force_sync or previous["internet_connected"] is not True or not synchronized:
+            manual_mode = clock["NTP"] != "yes"
+            update_network_state(shared_state, data_lock, manual_time_mode=manual_mode,
+                                 ntp_synchronized=not manual_mode and clock["NTPSynchronized"] == "yes")
+            if command and command["action"] == "set_manual":
+                old_time = datetime.now().astimezone().isoformat(timespec="seconds")
+                update_network_state(shared_state, data_lock, phase="setting-time",
+                                     message="Disabling NTP and applying the requested Pi local date/time...")
+                apply_clock_change("set_manual", command["datetime"])
+                clock = read_clock_status()
+                if clock["NTP"] != "no":
+                    raise RuntimeError("Could not verify that automatic NTP was disabled.")
                 update_network_state(
-                    shared_state, data_lock, phase="syncing",
-                    message="Internet reachable. Requesting a fresh NTP date/time sync...",
+                    shared_state, data_lock, manual_time_mode=True, ntp_synchronized=False,
+                    phase="manual", error=None,
+                    message="Manual date/time applied. Automatic NTP is disabled until you click Sync time.",
                 )
-                force_system_time_sync(stop_event)
+                report_anomaly("SYSTEM_TIME_CHANGED", previous_time=old_time,
+                               requested_pi_local_time=command["datetime"], mode="manual")
+            else:
+                if command and command["action"] == "sync":
+                    update_network_state(shared_state, data_lock, phase="enabling-ntp",
+                                         message="Re-enabling automatic NTP synchronization...")
+                    apply_clock_change("resume_ntp")
+                    clock = read_clock_status()
+                    if clock["NTP"] != "yes":
+                        raise RuntimeError("Could not verify that automatic NTP was enabled.")
+                    manual_mode = False
+                    update_network_state(shared_state, data_lock, manual_time_mode=False)
+                online, error = check_internet_connection()
                 update_network_state(
-                    shared_state, data_lock, ntp_synchronized=True,
-                    last_sync=datetime.now().astimezone().isoformat(timespec="seconds"),
+                    shared_state, data_lock, internet_connected=online,
+                    last_checked=datetime.now().astimezone().isoformat(timespec="seconds"),
                 )
-            update_network_state(
-                shared_state, data_lock, phase="complete", error=None,
-                message="Internet reachable. Pi date/time is synchronized by NTP.",
-            )
+                if not online:
+                    raise RuntimeError(error)
+                if stop_event.is_set():
+                    break
+                if manual_mode:
+                    update_network_state(
+                        shared_state, data_lock, phase="manual", error=None,
+                        message="Internet reachable. Manual time mode: NTP is disabled. Click Sync time to resume automatic time.",
+                    )
+                else:
+                    synchronized = clock["NTPSynchronized"] == "yes"
+                    if command and command["action"] == "sync":
+                        update_network_state(
+                            shared_state, data_lock, phase="syncing",
+                            message="Internet reachable. Requesting a fresh NTP date/time sync...",
+                        )
+                        force_system_time_sync(stop_event)
+                        update_network_state(
+                            shared_state, data_lock, ntp_synchronized=True,
+                            last_sync=datetime.now().astimezone().isoformat(timespec="seconds"),
+                        )
+                        synchronized = True
+                    update_network_state(
+                        shared_state, data_lock,
+                        phase="complete" if synchronized else "waiting-ntp", error=None,
+                        ntp_synchronized=synchronized,
+                        message=("Internet reachable. Pi date/time is synchronized by NTP."
+                                 if synchronized else
+                                 "Automatic NTP is enabled; waiting for the system service. Click Sync time for an immediate sync."),
+                    )
         except Exception as exc:
             message = str(exc)
-            update_network_state(
-                shared_state, data_lock, phase="error", error=message,
-                message=message, ntp_synchronized=None,
-            )
+            # Re-read after partial failures: disabling NTP may have succeeded before setting time failed.
+            try:
+                clock = read_clock_status()
+                update_network_state(shared_state, data_lock, manual_time_mode=clock["NTP"] != "yes",
+                                     ntp_synchronized=clock["NTP"] == "yes" and clock["NTPSynchronized"] == "yes")
+            except Exception:
+                update_network_state(shared_state, data_lock, manual_time_mode=None, ntp_synchronized=None)
+            update_network_state(shared_state, data_lock, phase="error", error=message, message=message)
             if message != previous.get("error"):
                 logging.error("Internet/time check: %s", message)
         finally:
@@ -715,10 +837,8 @@ def internet_time_worker(stop_event, data_lock, shared_state):
         deadline = time.monotonic() + INTERNET_CHECK_INTERVAL
         while not stop_event.is_set():
             if wake_event.wait(min(0.25, max(0.0, deadline - time.monotonic()))):
-                force_sync = True
                 break
             if time.monotonic() >= deadline:
-                force_sync = False
                 break
 
 
@@ -727,6 +847,7 @@ def internet_time_worker(stop_event, data_lock, shared_state):
 # ==============================================================================
 
 dashboard_app = Flask(__name__)
+dashboard_app.config["MAX_CONTENT_LENGTH"] = 8192
 web_shared_state_ref = None
 
 DASHBOARD_HTML = r"""
@@ -790,12 +911,22 @@ DASHBOARD_HTML = r"""
         .info-card h3 { margin-top: 0; color: var(--info-heading); font-size: 15px; border-bottom: 1px solid var(--info-border); padding-bottom: 6px; }
         .info-card ul { margin: 0; padding-left: 20px; font-size: 13px; color: var(--info-text); line-height: 1.5; }
         .info-card li { margin-bottom: 6px; }
+        .clock-card { text-align: left; padding: 22px; border-left: 4px solid var(--heading-color); }
+        .clock-time { display: block; margin-top: 10px; font-size: clamp(32px, 7vw, 52px); font-weight: bold; line-height: 1.15; color: var(--val-color); font-variant-numeric: tabular-nums; }
+        .clock-date { margin-top: 8px; font-size: clamp(17px, 3.5vw, 22px); color: var(--text-color); }
+        .clock-details { margin: 10px 0 0; font-size: 13px; color: var(--sub-text); }
+        .clock-card.stale .clock-time { opacity: 0.55; }
         .network-tools { text-align: left; }
         .network-tools p { margin: 8px 0; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
         .network-tools.error { border-width: 2px; }
         .theme-btn:disabled { opacity: 0.6; cursor: wait; }
         #network-error-dialog { background: var(--card-bg); color: var(--text-color); border: 2px solid var(--border-color); border-radius: 8px; padding: 22px; max-width: min(500px, 85vw); }
         #network-error-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+        #manual-time-dialog { background: var(--card-bg); color: var(--text-color); border: 2px solid var(--border-color); border-radius: 8px; padding: 22px; max-width: min(500px, 85vw); }
+        #manual-time-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+        #manual-time-dialog p { line-height: 1.5; }
+        #manual-time-input { box-sizing: border-box; width: 100%; padding: 10px; margin: 10px 0; background: var(--box-bg); color: var(--text-color); border: 1px solid var(--border-color); border-radius: 6px; font: inherit; }
+        .clock-actions { margin-top: 14px; }
         #network-error-text { white-space: pre-wrap; overflow-wrap: anywhere; }
     </style>
 </head>
@@ -805,9 +936,30 @@ DASHBOARD_HTML = r"""
             <h1>AMC131M03 Power Quality Dashboard</h1>
             <button class="theme-btn" id="theme-toggle" onclick="toggleTheme()">Switch to Dark Mode</button>
         </div>
+        <section class="section-box clock-card" id="pi-clock-panel" aria-labelledby="pi-clock-title">
+            <div class="metric-title" id="pi-clock-title">Pi Date &amp; Time</div>
+            <time class="clock-time" id="pi-clock">--:--:--</time>
+            <div class="clock-date" id="pi-date">Waiting for the Pi's date...</div>
+            <p class="clock-details" id="pi-clock-details" role="status" aria-live="polite">Waiting for Pi system time...</p>
+            <p class="clock-details" id="pi-time-mode">Checking time mode...</p>
+            <div class="clock-actions"><button class="theme-btn" id="manual-time-btn" onclick="openManualTimeDialog()" disabled>Set date/time manually...</button></div>
+        </section>
+        <dialog id="manual-time-dialog" aria-labelledby="manual-time-title">
+            <h2 id="manual-time-title">Set Pi date &amp; time</h2>
+            <p>Enter the time in the <strong>Pi's configured local timezone</strong>, not your computer's timezone. The Pi's timezone setting will not change.</p>
+            <div id="manual-time-fields">
+                <label for="manual-time-input">Date and time (including seconds)</label>
+                <input type="datetime-local" id="manual-time-input" step="1" min="2000-01-01T00:00:00" max="2099-12-31T23:59:59" required>
+            </div>
+            <p id="clock-change-warning"><strong>Warning:</strong> This changes the entire Pi system clock and future log timestamps. Automatic NTP will stay disabled, including after restarting the dashboard, until you click <strong>Sync time</strong>.</p>
+            <p class="metric-sub" id="manual-time-error" role="alert"></p>
+            <div class="log-tools">
+                <button class="theme-btn" id="apply-manual-time-btn" onclick="applyManualTime()">Apply manual date/time</button>
+                <button class="theme-btn" onclick="closeClockDialog()">Cancel</button>
+            </div>
+        </dialog>
         <div class="section-box network-tools" id="network-panel">
-            <div class="metric-title">Pi Internet &amp; Date/Time</div>
-            <p id="pi-clock">Pi clock: waiting...</p>
+            <div class="metric-title">Internet &amp; Time Synchronization</div>
             <p id="network-state" role="status" aria-live="polite">Waiting for connection check...</p>
             <p id="network-details"></p>
             <button class="theme-btn" id="sync-time-btn" onclick="checkInternetAndSync()">Check internet &amp; sync time</button>
@@ -869,9 +1021,13 @@ DASHBOARD_HTML = r"""
     </div>
     <script>
         const TIME_SYNC_TOKEN = {{ time_sync_token | tojson }};
+        let clockDialogAction = 'manual';
         let lastNetworkPopupError = null;
         let syncRequestInFlight = false;
         let nominalRequestInFlight = false;
+        let manualTimeRequestInFlight = false;
+        let latestPiTime = null;
+        let piClockValid = false;
 
         function updateCalibrationPanel(data) {
             const calibration = data.calibration;
@@ -927,16 +1083,118 @@ DASHBOARD_HTML = r"""
             }
         }
 
-        function updateNetworkPanel(network, piTime) {
+        function markPiClockStale(message) {
+            piClockValid = false;
+            document.getElementById('manual-time-btn').disabled = true;
+            document.getElementById('pi-clock-panel').classList.add('stale');
+            document.getElementById('pi-clock-details').innerText = message;
+        }
+
+        function updatePiClock(piTime) {
+            if (typeof piTime !== 'string' ||
+                !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})$/.test(piTime) ||
+                !Number.isFinite(Date.parse(piTime))) {
+                markPiClockStale('Pi date/time unavailable; waiting for a valid reading.');
+                return;
+            }
+            // Format the Pi's wall time, not the browser computer's local timezone.
+            latestPiTime = piTime;
+            piClockValid = true;
+            const wallTime = new Date(piTime.slice(0, 19) + 'Z');
+            const clock = document.getElementById('pi-clock');
+            clock.innerText = wallTime.toLocaleTimeString('en-US', {
+                timeZone: 'UTC', hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true
+            });
+            clock.setAttribute('datetime', piTime);
+            document.getElementById('pi-date').innerText = wallTime.toLocaleDateString('en-US', {
+                timeZone: 'UTC', weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
+            });
+            const offset = piTime.endsWith('Z') ? '+00:00' : piTime.slice(-6);
+            document.getElementById('pi-clock-details').innerText = 'Pi system time • UTC' + offset;
+            document.getElementById('pi-clock-panel').classList.remove('stale');
+        }
+
+        function closeClockDialog() {
+            document.getElementById('manual-time-dialog').close();
+        }
+
+        function openClockDialog(action) {
+            if (manualTimeRequestInFlight || syncRequestInFlight) return;
+            if (action === 'manual' && !piClockValid) return;
+            clockDialogAction = action;
+            const manual = action === 'manual';
+            const input = document.getElementById('manual-time-input');
+            if (manual) input.value = latestPiTime.slice(0, 19);
+            document.getElementById('manual-time-fields').hidden = !manual;
+            document.getElementById('manual-time-title').innerText = manual
+                ? 'Set Pi date & time' : 'Synchronize Pi date & time';
+            document.getElementById('clock-change-warning').innerText = manual
+                ? 'This changes the entire Pi system clock and log timestamps. NTP stays disabled until you click Sync time.'
+                : 'This re-enables automatic NTP and requests a fresh internet time synchronization.';
+            const button = document.getElementById('apply-manual-time-btn');
+            button.disabled = false;
+            button.innerText = manual ? 'Apply date/time' : 'Sync time';
+            document.getElementById('manual-time-error').innerText = '';
+            document.getElementById('manual-time-dialog').showModal();
+            if (manual) input.focus();
+        }
+
+        function openManualTimeDialog() {
+            openClockDialog('manual');
+        }
+
+        async function applyManualTime() {
+            if (manualTimeRequestInFlight) return;
+            const input = document.getElementById('manual-time-input');
+            const manual = clockDialogAction === 'manual';
+            if (manual && !input.reportValidity()) return;
+            let value = input.value;
+            if (value.length === 16) value += ':00';
+            if (manual && !window.confirm('Set the Pi system clock to ' + value.replace('T', ' ') + ' in the Pi local timezone? Automatic NTP will stay disabled until you click Sync time. Log timestamps will change.')) return;
+            manualTimeRequestInFlight = true;
+            document.getElementById('apply-manual-time-btn').disabled = true;
+            document.getElementById('manual-time-btn').disabled = true;
+            document.getElementById('sync-time-btn').disabled = true;
+            const error = document.getElementById('manual-time-error');
+            error.innerText = '';
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 5000);
+            try {
+                const pending = fetch(manual ? '/api/manual-time' : '/api/time-sync', {
+                    method: 'POST', cache: 'no-store', signal: controller.signal,
+                    headers: {'X-Dashboard-Token': TIME_SYNC_TOKEN,
+                              'X-Time-Sync-Token': TIME_SYNC_TOKEN, 'Content-Type': 'application/json'},
+                    body: JSON.stringify({local_datetime: manual ? value : undefined,
+                                          confirmed: true})
+                });
+                const response = await pending;
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || 'HTTP ' + response.status);
+                document.getElementById('pi-time-mode').innerText = result.message;
+                closeClockDialog();
+            } catch (err) {
+                error.innerText = 'Request not verified: ' + err.message + '. Check the clock status before retrying.';
+            } finally {
+                clearTimeout(timeout);
+                manualTimeRequestInFlight = false;
+                document.getElementById('apply-manual-time-btn').disabled = false;
+            }
+        }
+
+        function updateNetworkPanel(network) {
             if (!network) return;
-            document.getElementById('pi-clock').innerText = 'Pi clock: ' + piTime;
             document.getElementById('network-state').innerText = network.message;
             document.getElementById('network-panel').classList.toggle('error', Boolean(network.error));
             document.getElementById('network-details').innerText =
                 'Last connection check (Pi time): ' + (network.last_checked || 'not checked') +
                 '\nLast verified fresh NTP sync: ' + (network.last_sync || 'not verified this run');
             const button = document.getElementById('sync-time-btn');
-            button.disabled = network.busy || syncRequestInFlight;
+            button.disabled = network.busy || syncRequestInFlight || manualTimeRequestInFlight;
+            document.getElementById('manual-time-btn').disabled = !piClockValid || network.busy || syncRequestInFlight || manualTimeRequestInFlight;
+            const mode = network.manual_time_mode;
+            document.getElementById('pi-time-mode').innerText = network.busy
+                ? network.message
+                : ((mode === true ? 'Manual time mode — NTP disabled. ' : mode === false ? 'Automatic NTP mode. ' : 'Time mode unknown. ') + (network.error || ''));
             button.innerText = network.busy ? 'Checking / syncing...' : 'Check internet & sync time';
             if (network.error && network.error !== lastNetworkPopupError) {
                 lastNetworkPopupError = network.error;
@@ -947,28 +1205,9 @@ DASHBOARD_HTML = r"""
         }
 
         async function checkInternetAndSync() {
-            if (syncRequestInFlight) return;
-            syncRequestInFlight = true;
-            lastNetworkPopupError = null;
-            const button = document.getElementById('sync-time-btn');
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 5000);
-            button.disabled = true;
-            try {
-                const response = await fetch('/api/time-sync', {
-                    method: 'POST', cache: 'no-store', signal: controller.signal,
-                    headers: {'X-Time-Sync-Token': TIME_SYNC_TOKEN}
-                });
-                const result = await response.json();
-                if (!response.ok) throw new Error(result.error || 'HTTP ' + response.status);
-                document.getElementById('network-state').innerText = result.message;
-            } catch (err) {
-                showNetworkError('Could not request a check from the Pi: ' + err.message);
-            } finally {
-                clearTimeout(timeout);
-                syncRequestInFlight = false;
-                // Status polling will re-enable the button after the worker finishes.
-            }
+            if (syncRequestInFlight || manualTimeRequestInFlight) return;
+            openClockDialog('sync');
+            // Status polling will re-enable the button after the worker finishes.
         }
         function toggleTheme() {
             const html = document.documentElement;
@@ -1002,7 +1241,8 @@ DASHBOARD_HTML = r"""
                 });
                 if (!response.ok) throw new Error('HTTP ' + response.status);
                 const data = await response.json();
-                updateNetworkPanel(data.network, data.pi_time);
+                updatePiClock(data.pi_time);
+                updateNetworkPanel(data.network);
                 updateCalibrationPanel(data);
                 grid.classList.toggle('stale', data.is_stale || Boolean(data.worker_error));
 
@@ -1020,6 +1260,7 @@ DASHBOARD_HTML = r"""
                             : 'Nominal: Calibrating...';
                 }
             } catch (err) {
+                markPiClockStale('Connection lost — showing the last received Pi date and time.');
                 grid.classList.add('stale');
                 document.getElementById('recalibrate-btn').disabled = true;
                 document.getElementById('calibration-status').innerText =
@@ -1189,12 +1430,47 @@ def api_recalibrate_nominal():
     return response, 202
 
 
+@dashboard_app.route("/api/manual-time", methods=["POST"])
+def api_manual_time():
+    token = request.headers.get("X-Dashboard-Token", "")
+    if not secrets.compare_digest(token.encode("utf-8"), TIME_SYNC_TOKEN.encode("utf-8")):
+        return jsonify({"error": "Invalid clock-change token. Reload the dashboard."}), 403
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or body.get("confirmed") is not True:
+        return jsonify({"error": "Confirmation is required before changing the Pi system clock."}), 400
+    try:
+        local_datetime = validate_manual_datetime(body.get("local_datetime"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if web_shared_state_ref is None:
+        return jsonify({"error": "Dashboard is initializing."}), 503
+    state = web_shared_state_ref["state"]
+    with web_shared_state_ref["lock"]:
+        if state["network_status"]["busy"] or state["clock_request"] or state["time_sync_request_event"].is_set():
+            return jsonify({"error": "A clock or connection operation is already running. Please wait."}), 409
+        now = time.monotonic()
+        previous = state["last_clock_change_request"]
+        if previous is not None and now - previous < CLOCK_CHANGE_COOLDOWN:
+            return jsonify({"error": "Please wait 3 seconds between clock requests."}), 429
+        state["last_clock_change_request"] = now
+        state["clock_request"] = {"action": "set_manual", "datetime": local_datetime}
+        state["network_status"].update(busy=True, phase="queued", error=None,
+                                       message="Manual date/time change queued. Waiting for confirmation from the Pi...")
+        state["time_sync_request_event"].set()
+    response = jsonify({"message": "Manual date/time change queued. Watch the clock status for completion or errors."})
+    response.headers["Cache-Control"] = "no-store"
+    return response, 202
+
+
 @dashboard_app.route("/api/time-sync", methods=["POST"])
 def api_time_sync():
     # Token prevents cross-site requests; this LAN dashboard has no user login.
     token = request.headers.get("X-Time-Sync-Token", "")
     if not secrets.compare_digest(token.encode("utf-8"), TIME_SYNC_TOKEN.encode("utf-8")):
         return jsonify({"error": "Invalid time-sync request token. Reload the dashboard."}), 403
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or body.get("confirmed") is not True:
+        return jsonify({"error": "Confirm the time synchronization request."}), 400
     if web_shared_state_ref is None:
         return jsonify({"error": "Dashboard is initializing."}), 503
     state = web_shared_state_ref["state"]
@@ -1205,10 +1481,15 @@ def api_time_sync():
         previous = state["last_manual_time_sync"]
         if previous is not None and now - previous < TIME_SYNC_COOLDOWN:
             return jsonify({"error": "Please wait 30 seconds between manual time-sync requests."}), 429
+        previous_clock_request = state["last_clock_change_request"]
+        if previous_clock_request is not None and now - previous_clock_request < CLOCK_CHANGE_COOLDOWN:
+            return jsonify({"error": "Please wait 3 seconds between clock requests."}), 429
+        state["last_clock_change_request"] = now
         state["last_manual_time_sync"] = now
         state["network_status"].update(
             busy=True, phase="queued", error=None, message="Connection/time check queued...",
         )
+        state["clock_request"] = {"action": "sync"}
         state["time_sync_request_event"].set()
     response = jsonify({"message": "Checking internet and synchronizing the Pi clock..."})
     response.headers["Cache-Control"] = "no-store"
@@ -1311,11 +1592,14 @@ def create_shared_state():
             "error": None,
             "message": "Collecting startup nominal voltage samples...",
         },
+        "clock_request": None,
         "time_sync_request_event": Event(),
         "last_manual_time_sync": None,
+        "last_clock_change_request": None,
         "network_status": {
             "busy": False,
             "phase": "waiting",
+            "manual_time_mode": None,
             "internet_connected": None,
             "ntp_synchronized": None,
             "last_checked": None,
@@ -1411,6 +1695,9 @@ def update_waveform_plot(plot_ax, average_lines, snapshot, now):
 
 
 def main() -> int:
+    # Keep Python timestamps and timedatectl aligned with the Pi's configured timezone.
+    os.environ.pop("TZ", None)
+    time.tzset()
     spi = spidev.SpiDev()
     reset = None
     xen = None
@@ -1562,6 +1849,8 @@ def main() -> int:
 
     finally:
         stop_event.set()
+        with data_lock:
+            shared_state["clock_request"] = None
         shared_state["time_sync_request_event"].set()
         if network_thread is not None:
             network_thread.join(timeout=2.0)
