@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-# command to run dashboard in ssh terminal: python3 iso_adc_withVoltageDis_webview.py
+"""command to run script in ssh terminal:
+/home/pi/adc-plot-env/bin/python /home/pi/Scripts/iso_adc_withVoltageDis_webview.py
 
-"""
 Read ISO ADC 7 / AMC131M03 voltage data on Raspberry Pi SPI0.
 
 background thread polls SPI, tracks positive-going zero crossings, captures
 100-sample waveform blocks, calibrates AC RMS baselines, detects EN 50160
-power quality events. live web dashboard 172.17.223.251:5000.
+power quality events. live web dashboard: 172.17.223.251:5000.
 """
 
 from collections import deque
@@ -14,6 +14,7 @@ from datetime import datetime
 from flask import Flask, jsonify, render_template_string, Response, request
 from gpiozero import DigitalOutputDevice
 
+import csv
 import io
 import json
 import logging
@@ -87,12 +88,58 @@ TIME_SYNC_TOKEN = secrets.token_urlsafe(32)
 LOG_FILE = Path(__file__).resolve().parent / "log.txt"
 
 # logging level ERROR only
+LOG_HANDLER = logging.FileHandler(LOG_FILE, mode="a", encoding="utf-8")
 logging.basicConfig(
-    filename=LOG_FILE,
-    filemode="a",
+    handlers=[LOG_HANDLER],
     level=logging.ERROR,
     format="%(asctime)s %(levelname)s %(message)s",
 )
+
+def read_log_snapshot():
+    """Take a consistent snapshot using the same lock as logging writes."""
+    with LOG_HANDLER.lock:
+        LOG_HANDLER.flush()
+        try:
+            return LOG_FILE.read_bytes()
+        except FileNotFoundError:
+            return b""
+
+
+def csv_safe_cell(value):
+    """Prevent log text from being interpreted as spreadsheet formulas."""
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
+def log_snapshot_to_csv(snapshot):
+    """Keep structured event fields AND every original line, including errors."""
+    fields = ["log_timestamp", "level", "event_timestamp", "event", "channel",
+              "measured_ac_rms", "nominal_rms", "ratio", "message", "extra_json", "raw_line"]
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=fields)
+    writer.writeheader()
+    pattern = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3}) ([A-Z]+) (.*)$")
+    for line in snapshot.decode("utf-8", errors="replace").splitlines():
+        row = {"raw_line": line, "message": line}
+        match = pattern.match(line)
+        if match:
+            row.update(log_timestamp=match[1], level=match[2], message=match[3])
+            try:
+                record = json.loads(match[3])
+            except (ValueError, TypeError):
+                record = None
+            if isinstance(record, dict):
+                row["event_timestamp"] = record.get("timestamp", "")
+                for key in ("event", "channel", "measured_ac_rms", "nominal_rms", "ratio"):
+                    value = record.get(key, "")
+                    row[key] = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+                extras = {key: value for key, value in record.items()
+                          if key not in {"timestamp", "event", "channel", "measured_ac_rms", "nominal_rms", "ratio"}}
+                row["extra_json"] = json.dumps(extras, ensure_ascii=False) if extras else ""
+        writer.writerow({key: csv_safe_cell(value) for key, value in row.items()})
+    return output.getvalue().encode("utf-8-sig")
+
 
 # ==============================================================================
 # mathematical calculations and utility functions:
@@ -736,6 +783,8 @@ DASHBOARD_HTML = r"""
         .metrics-grid.stale .metric-value { opacity: 0.55; }
         .section-box { background: var(--box-bg); border: 1px solid var(--border-color); border-radius: 6px; padding: 15px; margin-bottom: 20px; text-align: center; }
         .section-box img { width: 100%; max-width: 800px; height: auto; border-radius: 4px; border: 1px solid var(--border-color); }
+        .log-tools { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; text-align: left; }
+        .log-tools select { background: var(--btn-bg); color: var(--btn-text); border: 1px solid var(--border-color); padding: 8px; border-radius: 6px; }
         .log-viewer { background: #090d16; color: #38bdf8; font-family: monospace; font-size: 12px; padding: 12px; border-radius: 6px; height: 180px; overflow-y: scroll; text-align: left; border: 1px solid #334155; white-space: pre-wrap; word-break: break-all; }
         .info-card { background: var(--info-bg); border: 1px solid var(--info-border); border-radius: 6px; padding: 15px; margin-bottom: 20px; text-align: left; }
         .info-card h3 { margin-top: 0; color: var(--info-heading); font-size: 15px; border-bottom: 1px solid var(--info-border); padding-bottom: 6px; }
@@ -796,6 +845,16 @@ DASHBOARD_HTML = r"""
         </div>
         <div class="section-box">
             <div class="metric-title" style="margin-bottom: 10px; text-align: left;">Event Log Viewer (log.txt)</div>
+            <div class="log-tools">
+                <label for="log-export-format">Export format:</label>
+                <select id="log-export-format">
+                    <option value="txt">Text (.txt)</option>
+                    <option value="csv">CSV (.csv)</option>
+                </select>
+                <button class="theme-btn" id="export-log-btn" onclick="exportLog()">Export full log</button>
+                <button class="theme-btn" id="clear-log-btn" onclick="clearLog()">Clear log...</button>
+            </div>
+            <p class="metric-sub" id="log-action-status" role="status" aria-live="polite"></p>
             <div class="log-viewer" id="log-box">Waiting for power quality events or anomalies...</div>
         </div>
         <div class="info-card">
@@ -973,16 +1032,97 @@ DASHBOARD_HTML = r"""
             }
         }
 
-        function updateLogs() {
-            fetch('/api/logs')
-                .then(response => response.json())
-                .then(data => {
-                    if (data.logs && data.logs.length > 0) {
-                        var logBox = document.getElementById('log-box');
-                        logBox.innerText = data.logs.join('\n');
-                        logBox.scrollTop = logBox.scrollHeight;
-                    }
-                }).catch(err => console.error('Logs fetch error:', err));
+        let logActionInFlight = false;
+        let clearLogInFlight = false;
+        let logPollSequence = 0;
+
+        function setLogControlsBusy(busy) {
+            logActionInFlight = busy;
+            for (const id of ['export-log-btn', 'clear-log-btn', 'log-export-format']) {
+                document.getElementById(id).disabled = busy;
+            }
+        }
+
+        async function exportLog() {
+            if (logActionInFlight) return;
+            const format = document.getElementById('log-export-format').value;
+            const status = document.getElementById('log-action-status');
+            setLogControlsBusy(true);
+            status.innerText = 'Preparing full log download...';
+            try {
+                const response = await fetch('/api/logs/export?format=' + encodeURIComponent(format), {
+                    cache: 'no-store'
+                });
+                if (!response.ok) {
+                    const result = await response.json();
+                    throw new Error(result.error || 'HTTP ' + response.status);
+                }
+                const blob = await response.blob();
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                const header = response.headers.get('Content-Disposition') || '';
+                const filename = header.match(/filename="([^"]+)"/);
+                link.href = url;
+                link.download = filename ? filename[1] : 'adc-log.' + format;
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 60000);
+                status.innerText = 'Download requested. The log on the Pi was not changed.';
+            } catch (err) {
+                status.innerText = 'Could not export log: ' + err.message;
+            } finally {
+                setLogControlsBusy(false);
+            }
+        }
+
+        async function clearLog() {
+            if (logActionInFlight) return;
+            if (!window.confirm('WARNING: This permanently clears the ENTIRE log.txt on the Pi, not just the displayed entries. This cannot be undone. Export the log first if needed.\n\nClear the log now?')) return;
+            setLogControlsBusy(true);
+            clearLogInFlight = true;
+            ++logPollSequence;
+            const status = document.getElementById('log-action-status');
+            status.innerText = 'Clearing log...';
+            try {
+                const response = await fetch('/api/logs/clear', {
+                    method: 'POST', cache: 'no-store',
+                    headers: {'X-Dashboard-Token': TIME_SYNC_TOKEN, 'Content-Type': 'application/json'},
+                    body: JSON.stringify({confirmed: true})
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || 'HTTP ' + response.status);
+                document.getElementById('log-box').innerText = 'Waiting for power quality events or anomalies...';
+                status.innerText = result.message;
+            } catch (err) {
+                status.innerText = 'Clear request could not be verified: ' + err.message + '. Check the refreshed log before trying again.';
+            } finally {
+                clearLogInFlight = false;
+                setLogControlsBusy(false);
+                updateLogs();
+            }
+        }
+
+        async function updateLogs() {
+            if (clearLogInFlight) return;
+            const sequence = ++logPollSequence;
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 5000);
+            try {
+                const response = await fetch('/api/logs', {cache: 'no-store', signal: controller.signal});
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                const data = await response.json();
+                if (clearLogInFlight || sequence !== logPollSequence) return;
+                if (Array.isArray(data.logs)) {
+                    const logBox = document.getElementById('log-box');
+                    logBox.innerText = data.logs.join('\n');
+                    logBox.scrollTop = logBox.scrollHeight;
+                }
+            } catch (err) {
+                console.error('Logs fetch error:', err);
+            } finally {
+                clearTimeout(timeout);
+            }
         }
 
         updateMetrics();
@@ -1078,17 +1218,59 @@ def api_time_sync():
 @dashboard_app.route("/api/logs")
 def api_logs():
     try:
-        if LOG_FILE.exists():
-            with open(LOG_FILE, "r") as f:
-                lines = f.readlines()
-                if not lines:
-                    return jsonify({"logs": ["Waiting for power quality events or anomalies..."]})
-                tail_lines = [line.strip() for line in lines[-50:]]
-                return jsonify({"logs": tail_lines})
-        else:
-            return jsonify({"logs": ["Waiting for power quality events or anomalies..."]})
-    except Exception as exc:
-        return jsonify({"logs": [f"Error reading log file: {exc}"]})
+        with LOG_HANDLER.lock:
+            LOG_HANDLER.flush()
+            if LOG_FILE.exists():
+                with LOG_FILE.open("r", encoding="utf-8", errors="replace") as stream:
+                    lines = deque(stream, maxlen=50)
+            else:
+                lines = []
+        response = jsonify({"logs": [line.strip() for line in lines] or
+                            ["Waiting for power quality events or anomalies..."]})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except OSError as exc:
+        return jsonify({"logs": [f"Error reading log file: {exc}"]}), 500
+
+
+@dashboard_app.route("/api/logs/export")
+def api_export_logs():
+    export_format = request.args.get("format", "txt")
+    if export_format not in {"txt", "csv"}:
+        return jsonify({"error": "Choose txt or csv."}), 400
+    try:
+        snapshot = read_log_snapshot()
+        content = snapshot if export_format == "txt" else log_snapshot_to_csv(snapshot)
+        stamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S_%f")
+        return Response(
+            content, mimetype="text/plain" if export_format == "txt" else "text/csv",
+            headers={"Content-Disposition": f'attachment; filename="adc-log_{stamp}.{export_format}"',
+                     "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+    except OSError:
+        return jsonify({"error": "Could not read the log file. Check file permissions and storage."}), 500
+
+
+@dashboard_app.route("/api/logs/clear", methods=["POST"])
+def api_clear_logs():
+    token = request.headers.get("X-Dashboard-Token", "")
+    if not secrets.compare_digest(token.encode("utf-8"), TIME_SYNC_TOKEN.encode("utf-8")):
+        return jsonify({"error": "Invalid clear-log token. Reload the dashboard."}), 403
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or body.get("confirmed") is not True:
+        return jsonify({"error": "Explicit confirmation is required before clearing the log."}), 400
+    try:
+        # Truncate in place: do not unlink the file used by the active logging handler.
+        with LOG_HANDLER.lock:
+            LOG_HANDLER.flush()
+            with LOG_FILE.open("w", encoding="utf-8"):
+                pass
+        response = jsonify({"message": "Log cleared. New events and errors will continue to be logged."})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except OSError:
+        return jsonify({"error": "Could not clear the log. Check file permissions and storage."}), 500
+
 
 @dashboard_app.route("/plot.png")
 def plot_png():
