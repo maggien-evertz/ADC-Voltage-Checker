@@ -95,8 +95,29 @@ TIME_SYNC_TOKEN = secrets.token_urlsafe(32)
 
 LOG_FILE = Path(__file__).resolve().parent / "log.txt"
 
+class VoltageEventLogFilter(logging.Filter):
+    """Keep the file log limited to CH0/CH1 voltage power-quality events."""
+
+    def filter(self, record):
+        try:
+            event = json.loads(record.getMessage())
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(event, dict):
+            return False
+        channel = event.get("channel")
+        if type(channel) is not int or channel not in (0, 1):
+            return False
+        return event.get("event") in {
+            f"CH{channel} VOLT_SAG detected",
+            f"CH{channel} VOLT_SWELL detected",
+            f"CH{channel} INTERRUPTION detected",
+        }
+
+
 # logging level ERROR only
 LOG_HANDLER = logging.FileHandler(LOG_FILE, mode="a", encoding="utf-8")
+LOG_HANDLER.addFilter(VoltageEventLogFilter())
 logging.basicConfig(
     handlers=[LOG_HANDLER],
     level=logging.ERROR,
@@ -1109,8 +1130,7 @@ DASHBOARD_HTML = r"""
             document.getElementById('pi-date').innerText = wallTime.toLocaleDateString('en-US', {
                 timeZone: 'UTC', weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
             });
-            const offset = piTime.endsWith('Z') ? '+00:00' : piTime.slice(-6);
-            document.getElementById('pi-clock-details').innerText = 'Pi system time • UTC' + offset;
+            document.getElementById('pi-clock-details').innerText = 'Pi system time';
             document.getElementById('pi-clock-panel').classList.remove('stale');
         }
 
