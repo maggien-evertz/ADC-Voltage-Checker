@@ -4,15 +4,7 @@
 
 Read ISO ADC 7 / AMC131M03 voltage data on Raspberry Pi SPI0.
 
-background thread polls SPI, tracks positive-going zero crossings, captures
-100-sample waveform blocks, calibrates AC RMS baselines, detects EN 50160
-power quality events. live web dashboard: 172.17.223.251:5000.
-
-Manual date/time controls are included in this file; no helper script is required.
-Clock changes use non-interactive sudo timedatectl; no password is collected.
-The account running this script needs passwordless sudo for these commands.
-Keep Flask running as a normal user.
-Only expose this unauthenticated dashboard on a trusted network.
+Live web dashboard: 172.17.223.251:5000.
 """
 
 from collections import deque
@@ -66,14 +58,15 @@ STATUS_SEC_FAIL = 1 << 6            #status register bit 6 indicates critical SE
 STATUS_READY_MASK = 0b011
 
 VOLTS_PER_CODE = 1.2 / (1 << 23)    # converts signed 24-bit ADC code to voltage (V) for AMC131M03 with 1.2V reference
-SAMPLING_RATE_HZ = 600.0
 TRIGGER_BUFFER_SIZE = 100           # rolling sample buffer size for triggered waveform capture (100 samples at 600 SPS = 0.167 seconds)
 AVERAGE_BLOCK_COUNT = 10            # number of triggered waveform blocks to average for live waveform display
 STARTUP_DISCARD_SAMPLES = 10
 PRINT_INTERVAL = 0.5                # seconds between console printouts of current status and voltage readings
 BASELINE_SAMPLES = 100
-RMS_CYCLES = 5                      # number of zero-crossing cycles to use for AC RMS calculation (5 cycles at 60 Hz = 0.083 seconds)
 PLOT_REFRESH_SECONDS = 0.1
+PLOT_VIEWER_TIMEOUT_SECONDS = 5.0   # stop rendering the waveform PNG when no browser has requested it recently
+LOG_TAIL_LINES = 50
+LOG_TAIL_BYTES = 64 * 1024          # read only the end of log.txt for the live log viewer
 STALE_TIMEOUT_SECONDS = 2.0
 CROSSING_TIMEOUT_SECONDS = 0.5
 NOMINAL_RECALIBRATION_TIMEOUT_SECONDS = 5.0
@@ -96,15 +89,20 @@ TIME_SYNC_TOKEN = secrets.token_urlsafe(32)
 LOG_FILE = Path(__file__).resolve().parent / "log.txt"
 
 class VoltageEventLogFilter(logging.Filter):
-    """Keep the file log limited to CH0/CH1 voltage power-quality events."""
+    """Keep CH0/CH1 voltage events, clock changes, and plain-text errors/exceptions.
+
+    Other structured (JSON) events are dropped so the log stays focused.
+    """
 
     def filter(self, record):
         try:
             event = json.loads(record.getMessage())
         except (ValueError, TypeError):
-            return False
+            return True     # plain-text error or exception message
         if not isinstance(event, dict):
-            return False
+            return True
+        if event.get("event") == "SYSTEM_TIME_CHANGED":
+            return True
         channel = event.get("channel")
         if type(channel) is not int or channel not in (0, 1):
             return False
@@ -142,7 +140,7 @@ def csv_safe_cell(value):
 
 
 def log_snapshot_to_csv(snapshot):
-    """Keep structured event fields AND every original line, including errors."""
+    """Keep structured event fields and every original line, including errors."""
     fields = ["log_timestamp", "level", "event_timestamp", "event", "channel",
               "measured_ac_rms", "nominal_rms", "ratio", "message", "extra_json", "raw_line"]
     output = io.StringIO(newline="")
@@ -277,10 +275,10 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
         last_metrics_update = float("-inf")
         last_capture_publish = float("-inf")
         last_accepted_monotonic = None
-        valid_sample_count = 0
         last_ch2_voltage = math.nan
 
         prev_voltage = 0.0
+        prev_sample_time = None
         prev_crossing_time = None
         current_frequency = None
 
@@ -293,20 +291,6 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
 
         # main acquisition loop: poll ADC, detect zero crossings, capture waveform blocks, calibrate RMS, and update shared state
         while not stop_event.is_set():
-            # Only the acquisition worker owns the nominal values and sample windows.
-            with data_lock:
-                recalibration_requested = shared_state["nominal_recalibration_requested"]
-                shared_state["nominal_recalibration_requested"] = False
-            if recalibration_requested:
-                recalibration_active = True
-                recalibration_started = time.monotonic()
-                for window in recalibration_windows:
-                    window.clear()
-                update_calibration_status(
-                    shared_state, data_lock, busy=True, phase="collecting", error=None,
-                    samples_collected=0,
-                    message="Collecting fresh CH0/CH1 samples; event detection temporarily paused.",
-                )
             if (recalibration_active and time.monotonic() - recalibration_started
                     >= NOMINAL_RECALIBRATION_TIMEOUT_SECONDS):
                 recalibration_active = False
@@ -319,9 +303,6 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
 
             rx = null_frame()
             status = status_from_frame(rx)
-
-            with data_lock:
-                shared_state["last_status"] = status
 
             if ((status >> 8) & 0b11) != 0b01:
                 raise RuntimeError(f"Unexpected STATUS 0x{status:04X}; check SPI wiring.")
@@ -351,6 +332,7 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
                 temp_triggered_times = []
                 temp_triggered_vals = [[], [], []]
                 prev_voltage = 0.0
+                prev_sample_time = None
                 prev_crossing_time = None
                 current_frequency = None
                 for window in calibration_windows:
@@ -360,19 +342,17 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
                         window.clear()
                     update_calibration_status(
                         shared_state, data_lock, samples_collected=0,
-                        message="Sample gap detected; waiting for 100 fresh consecutive samples per channel.",
+                        message=f"Sample gap detected; waiting for {BASELINE_SAMPLES} fresh consecutive samples per channel.",
                     )
                 with data_lock:
                     shared_state["triggered_blocks"].clear()
                     shared_state["current_block"] = None
                     shared_state["last_crossing_monotonic"] = None
                     shared_state["times"].clear()
-                    shared_state["crossings"].clear()
                     for channel_values in shared_state["values"]:
                         channel_values.clear()
 
             last_accepted_monotonic = sample_wall_time
-            valid_sample_count += 1
             raw = channels_from_frame(rx)
             volts = [value * VOLTS_PER_CODE for value in raw]
             if status & 0b100:
@@ -385,17 +365,23 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
             # detect positive-going zero crossing at 0.0V
             is_zero_crossing = prev_voltage < 0.0 and ch0_volts >= 0.0
 
-            # update frequency estimate based on zero crossings
+            # update frequency estimate based on zero crossings; linearly interpolate the
+            # exact crossing instant between the two samples to avoid sample-period quantization
             if is_zero_crossing:
+                if prev_sample_time is not None and ch0_volts != prev_voltage:
+                    fraction = -prev_voltage / (ch0_volts - prev_voltage)
+                    crossing_time = prev_sample_time + fraction * (sample_time - prev_sample_time)
+                else:
+                    crossing_time = sample_time
                 if prev_crossing_time is not None:
-                    period = sample_time - prev_crossing_time
+                    period = crossing_time - prev_crossing_time
                     if 0.01 < period < 0.04:
                         measured_freq = 1.0 / period
                         current_frequency = (
                             measured_freq if current_frequency is None
                             else 0.8 * current_frequency + 0.2 * measured_freq
                         )
-                prev_crossing_time = sample_time
+                prev_crossing_time = crossing_time
 
             # capture triggered waveform blocks (also fallback to continuous capture if zero-crossing takes a moment)
             if is_zero_crossing and not capturing_triggered:
@@ -425,15 +411,16 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
 
             # update shared state with latest sample data, frequency, and zero crossing events
             prev_voltage = ch0_volts
-            
+            prev_sample_time = sample_time
+
+            # single lock acquisition per sample: publish data and pick up any recalibration request
             with data_lock:
+                recalibration_requested = shared_state["nominal_recalibration_requested"]
+                shared_state["nominal_recalibration_requested"] = False
                 shared_state["times"].append(sample_time)
-                shared_state["frequency"] = current_frequency
                 shared_state["last_sample_monotonic"] = sample_wall_time
-                shared_state["valid_sample_count"] = valid_sample_count
 
                 if is_zero_crossing:
-                    shared_state["crossings"].append(sample_time)
                     shared_state["last_crossing_monotonic"] = sample_wall_time
 
                 if capturing_triggered and (
@@ -449,13 +436,17 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
                 for channel, value in enumerate(volts):
                     shared_state["values"][channel].append(value)
 
-                while shared_state["times"] and sample_time - shared_state["times"][0] > 1.0:
-                    shared_state["times"].popleft()
-                    for channel_values in shared_state["values"]:
-                        channel_values.popleft()
-
-                while shared_state["crossings"] and sample_time - shared_state["crossings"][0] > 1.0:
-                    shared_state["crossings"].popleft()
+            # Only the acquisition worker owns the nominal values and sample windows.
+            if recalibration_requested:
+                recalibration_active = True
+                recalibration_started = time.monotonic()
+                for window in recalibration_windows:
+                    window.clear()
+                update_calibration_status(
+                    shared_state, data_lock, busy=True, phase="collecting", error=None,
+                    samples_collected=0,
+                    message="Collecting fresh CH0/CH1 samples; event detection temporarily paused.",
+                )
 
             # feed calibration windows
             if discard:
@@ -470,6 +461,9 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
             if sample_wall_time - last_metrics_update < PLOT_REFRESH_SECONDS:
                 continue
             last_metrics_update = sample_wall_time
+
+            # compute live RMS once per channel; reused for event detection and the dashboard
+            live_rms = [ac_rms_from_volts(list(window)) for window in calibration_windows]
 
             just_recalibrated = False
             if recalibration_active:
@@ -502,7 +496,7 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
                     samples_collected=min(len(window) for window in calibration_windows),
                 )
                 if all(len(window) >= BASELINE_SAMPLES for window in calibration_windows):
-                    baseline_rms = [ac_rms_from_volts(list(window)) for window in calibration_windows]
+                    baseline_rms = list(live_rms)
                     print(f"AC RMS baseline calibrated: CH0={baseline_rms[0]:.4f}V, CH1={baseline_rms[1]:.4f}V")
                     update_calibration_status(
                         shared_state, data_lock, busy=False, phase="complete", error=None,
@@ -512,8 +506,7 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
                     )
             elif not recalibration_active and not just_recalibrated:
                 for channel in range(2):
-                    window = calibration_windows[channel]
-                    measured_rms = ac_rms_from_volts(list(window))
+                    measured_rms = live_rms[channel]
 
                     if measured_rms is None or baseline_rms[channel] is None:
                         continue
@@ -541,14 +534,11 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
                         event_active[channel] = current_event
 
             # continuously update dashboard metrics so numbers show up immediately
-            ch0_rms_val = ac_rms_from_volts(list(calibration_windows[0])) or 0.0
-            ch1_rms_val = ac_rms_from_volts(list(calibration_windows[1])) or 0.0
-
             with data_lock:
                 shared_state["latest_metrics"] = {
                     "frequency": current_frequency,
-                    "ch0_rms": ch0_rms_val,
-                    "ch1_rms": ch1_rms_val,
+                    "ch0_rms": live_rms[0] or 0.0,
+                    "ch1_rms": live_rms[1] or 0.0,
                     "ch0_nom": baseline_rms[0] if baseline_rms else None,
                     "ch1_nom": baseline_rms[1] if baseline_rms else None,
                     "calibrated": baseline_rms is not None and not recalibration_active,
@@ -581,7 +571,6 @@ def adc_acquisition_worker(spi, stop_event, data_lock, shared_state):
 
 def check_internet_connection():
     """Check known responses, rejecting redirects and typical captive portals."""
-    errors = []
     for url, expected_status, expected_body in INTERNET_PROBES:
         try:
             probe = urllib.request.Request(url, headers={"User-Agent": "ADC-Dashboard/1.0"})
@@ -590,10 +579,8 @@ def check_internet_connection():
                 if (response.geturl() == url and response.status == expected_status
                         and body == expected_body):
                     return True, None
-                errors.append("Unexpected response or captive portal")
-        except Exception as exc:
-            errors.append(str(exc))
-    logging.debug("Internet probe failures: %s", errors)
+        except Exception:
+            pass    # try the next probe
     return False, (
         "Internet check failed: neither connection-check endpoint was reachable with "
         "the expected response. Check Wi-Fi/Ethernet, DNS, firewall/proxy settings, "
@@ -650,15 +637,8 @@ def force_system_time_sync(stop_event):
         raise RuntimeError("Time synchronization cancelled during shutdown.")
 
     # Grant ONLY this exact restart command via sudoers; do not run Flask as root.
-    try:
-        run_clock_admin_command(
-            ["restart", "systemd-timesyncd.service"], program=SYSTEMCTL,
-        )
-    except RuntimeError as exc:
-        raise RuntimeError(
-            "Cannot request an immediate NTP sync. The account running this script must "
-            "be allowed to restart systemd-timesyncd via sudo. " + str(exc)
-        ) from exc
+    # run_clock_admin_command already explains the passwordless-sudo requirement on failure.
+    run_clock_admin_command(["restart", "systemd-timesyncd.service"], program=SYSTEMCTL)
 
     deadline = time.monotonic() + TIME_SYNC_TIMEOUT
     last_error = None
@@ -680,7 +660,7 @@ def force_system_time_sync(stop_event):
     detail = " " + last_error if last_error else ""
     raise RuntimeError(
         "Internet check passed, but a fresh NTP synchronization could not be "
-        "verified within 45 seconds. Check the configured NTP server and UDP port "
+        f"verified within {TIME_SYNC_TIMEOUT:g} seconds. Check the configured NTP server and UDP port "
         "123; web access does not guarantee NTP access." + detail
     )
 
@@ -941,10 +921,8 @@ DASHBOARD_HTML = r"""
         .network-tools p { margin: 8px 0; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
         .network-tools.error { border-width: 2px; }
         .theme-btn:disabled { opacity: 0.6; cursor: wait; }
-        #network-error-dialog { background: var(--card-bg); color: var(--text-color); border: 2px solid var(--border-color); border-radius: 8px; padding: 22px; max-width: min(500px, 85vw); }
-        #network-error-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
-        #manual-time-dialog { background: var(--card-bg); color: var(--text-color); border: 2px solid var(--border-color); border-radius: 8px; padding: 22px; max-width: min(500px, 85vw); }
-        #manual-time-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+        dialog { background: var(--card-bg); color: var(--text-color); border: 2px solid var(--border-color); border-radius: 8px; padding: 22px; max-width: min(500px, 85vw); }
+        dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
         #manual-time-dialog p { line-height: 1.5; }
         #manual-time-input { box-sizing: border-box; width: 100%; padding: 10px; margin: 10px 0; background: var(--box-bg); color: var(--text-color); border: 1px solid var(--border-color); border-radius: 6px; font: inherit; }
         .clock-actions { margin-top: 14px; }
@@ -972,7 +950,7 @@ DASHBOARD_HTML = r"""
                 <label for="manual-time-input">Date and time (including seconds)</label>
                 <input type="datetime-local" id="manual-time-input" step="1" min="2000-01-01T00:00:00" max="2099-12-31T23:59:59" required>
             </div>
-            <p id="clock-change-warning"><strong>Warning:</strong> This changes the entire Pi system clock and future log timestamps. Automatic NTP will stay disabled, including after restarting the dashboard, until you click <strong>Sync time</strong>.</p>
+            <p id="clock-change-warning"></p>
             <p class="metric-sub" id="manual-time-error" role="alert"></p>
             <div class="log-tools">
                 <button class="theme-btn" id="apply-manual-time-btn" onclick="applyManualTime()">Apply manual date/time</button>
@@ -1008,7 +986,7 @@ DASHBOARD_HTML = r"""
         </div>
         <div class="section-box" style="text-align: left;">
             <button class="theme-btn" id="recalibrate-btn" onclick="recalculateNominal()" disabled>Recalculate nominal voltage (CH0 + CH1)</button>
-            <p class="metric-sub">Use only when the expected nominal input is connected and stable. Uses 100 fresh samples per channel, not continuous recalibration.</p>
+            <p class="metric-sub">Use only when the expected nominal input is connected and stable. Uses {{ baseline_samples }} fresh samples per channel, not continuous recalibration.</p>
             <p class="metric-sub" id="calibration-status" role="status" aria-live="polite">Waiting for startup calibration...</p>
             <p class="metric-sub" id="calibration-request-error" role="alert"></p>
         </div>
@@ -1033,7 +1011,7 @@ DASHBOARD_HTML = r"""
         <div class="info-card">
             <h3>EN 50160 Power Quality Disruption Criteria & Live Thresholds</h3>
             <ul>
-                <li><strong>Nominal Baseline (V<sub>nom</sub>):</strong> Calibrated automatically from the initial 100 samples per channel (displayed live above). Use the recalculation button after connecting a stable nominal input; the baseline does not continuously adapt.</li>
+                <li><strong>Nominal Baseline (V<sub>nom</sub>):</strong> Calibrated automatically from the initial {{ baseline_samples }} samples per channel (displayed live above). Use the recalculation button after connecting a stable nominal input; the baseline does not continuously adapt.</li>
                 <li><strong>Voltage Sag (Dip):</strong> Logged when measured AC RMS drops between <strong>10% and 90%</strong> of nominal (0.10 &middot; V<sub>nom</sub> &le; V<sub>RMS</sub> &lt; 0.90 &middot; V<sub>nom</sub>).</li>
                 <li><strong>Voltage Swell:</strong> Logged when measured AC RMS rises above <strong>10%</strong> of nominal (V<sub>RMS</sub> &gt; 1.10 &middot; V<sub>nom</sub>).</li>
                 <li><strong>Voltage Interruption:</strong> Logged when measured AC RMS drops below <strong>10%</strong> of nominal (&lt; 0.10 &middot; V<sub>nom</sub>).</li>
@@ -1042,6 +1020,7 @@ DASHBOARD_HTML = r"""
     </div>
     <script>
         const TIME_SYNC_TOKEN = {{ time_sync_token | tojson }};
+        const BASELINE_SAMPLES = {{ baseline_samples | tojson }};
         let clockDialogAction = 'manual';
         let lastNetworkPopupError = null;
         let syncRequestInFlight = false;
@@ -1059,7 +1038,7 @@ DASHBOARD_HTML = r"""
                 ? 'Calibrating nominal voltage...'
                 : 'Recalculate nominal voltage (CH0 + CH1)';
             let message = calibration.message;
-            if (calibration.busy) message += ' (' + calibration.samples_collected + '/100 samples per channel)';
+            if (calibration.busy) message += ' (' + calibration.samples_collected + '/' + BASELINE_SAMPLES + ' samples per channel)';
             if (data.worker_error) {
                 message = 'Acquisition error: ' + data.worker_error + '. Recalibration unavailable.';
             } else if (data.is_stale) {
@@ -1149,7 +1128,7 @@ DASHBOARD_HTML = r"""
             document.getElementById('manual-time-title').innerText = manual
                 ? 'Set Pi date & time' : 'Synchronize Pi date & time';
             document.getElementById('clock-change-warning').innerText = manual
-                ? 'This changes the entire Pi system clock and log timestamps. NTP stays disabled until you click Sync time.'
+                ? 'Warning: this changes the entire Pi system clock and future log timestamps. Automatic NTP stays disabled, including after restarting the dashboard, until you click Sync time.'
                 : 'This re-enables automatic NTP and requests a fresh internet time synchronization.';
             const button = document.getElementById('apply-manual-time-btn');
             button.disabled = false;
@@ -1182,8 +1161,7 @@ DASHBOARD_HTML = r"""
             try {
                 const pending = fetch(manual ? '/api/manual-time' : '/api/time-sync', {
                     method: 'POST', cache: 'no-store', signal: controller.signal,
-                    headers: {'X-Dashboard-Token': TIME_SYNC_TOKEN,
-                              'X-Time-Sync-Token': TIME_SYNC_TOKEN, 'Content-Type': 'application/json'},
+                    headers: {'X-Dashboard-Token': TIME_SYNC_TOKEN, 'Content-Type': 'application/json'},
                     body: JSON.stringify({local_datetime: manual ? value : undefined,
                                           confirmed: true})
                 });
@@ -1411,11 +1389,12 @@ DASHBOARD_HTML = r"""
 # flask routes for web dashboard and API endpoints
 @dashboard_app.route("/")
 def index():
-    return render_template_string(DASHBOARD_HTML, time_sync_token=TIME_SYNC_TOKEN)
+    return render_template_string(
+        DASHBOARD_HTML, time_sync_token=TIME_SYNC_TOKEN, baseline_samples=BASELINE_SAMPLES,
+    )
 
 @dashboard_app.route("/api/status")
 def api_status():
-    global web_shared_state_ref
     if web_shared_state_ref:
         with web_shared_state_ref["lock"]:
             payload = build_status_payload(web_shared_state_ref["state"], time.monotonic())
@@ -1445,7 +1424,7 @@ def api_recalibrate_nominal():
             busy=True, phase="queued", samples_collected=0, error=None,
             message="Nominal recalibration queued; previous values kept until fresh samples are collected.",
         )
-    response = jsonify({"message": "Collecting 100 fresh CH0/CH1 samples to recalculate nominal voltage..."})
+    response = jsonify({"message": f"Collecting {BASELINE_SAMPLES} fresh CH0/CH1 samples to recalculate nominal voltage..."})
     response.headers["Cache-Control"] = "no-store"
     return response, 202
 
@@ -1471,7 +1450,7 @@ def api_manual_time():
         now = time.monotonic()
         previous = state["last_clock_change_request"]
         if previous is not None and now - previous < CLOCK_CHANGE_COOLDOWN:
-            return jsonify({"error": "Please wait 3 seconds between clock requests."}), 429
+            return jsonify({"error": f"Please wait {CLOCK_CHANGE_COOLDOWN:g} seconds between clock requests."}), 429
         state["last_clock_change_request"] = now
         state["clock_request"] = {"action": "set_manual", "datetime": local_datetime}
         state["network_status"].update(busy=True, phase="queued", error=None,
@@ -1485,7 +1464,7 @@ def api_manual_time():
 @dashboard_app.route("/api/time-sync", methods=["POST"])
 def api_time_sync():
     # Token prevents cross-site requests; this LAN dashboard has no user login.
-    token = request.headers.get("X-Time-Sync-Token", "")
+    token = request.headers.get("X-Dashboard-Token", "")
     if not secrets.compare_digest(token.encode("utf-8"), TIME_SYNC_TOKEN.encode("utf-8")):
         return jsonify({"error": "Invalid time-sync request token. Reload the dashboard."}), 403
     body = request.get_json(silent=True)
@@ -1500,10 +1479,10 @@ def api_time_sync():
         now = time.monotonic()
         previous = state["last_manual_time_sync"]
         if previous is not None and now - previous < TIME_SYNC_COOLDOWN:
-            return jsonify({"error": "Please wait 30 seconds between manual time-sync requests."}), 429
+            return jsonify({"error": f"Please wait {TIME_SYNC_COOLDOWN:g} seconds between manual time-sync requests."}), 429
         previous_clock_request = state["last_clock_change_request"]
         if previous_clock_request is not None and now - previous_clock_request < CLOCK_CHANGE_COOLDOWN:
-            return jsonify({"error": "Please wait 3 seconds between clock requests."}), 429
+            return jsonify({"error": f"Please wait {CLOCK_CHANGE_COOLDOWN:g} seconds between clock requests."}), 429
         state["last_clock_change_request"] = now
         state["last_manual_time_sync"] = now
         state["network_status"].update(
@@ -1516,16 +1495,31 @@ def api_time_sync():
     return response, 202
 
 
+def read_log_tail():
+    """Return the last LOG_TAIL_LINES lines by reading only the end of the file.
+
+    Deliberately does not take LOG_HANDLER.lock: FileHandler flushes after every
+    record, and holding the lock here would block the acquisition thread whenever
+    it logs an event during a read.
+    """
+    try:
+        with LOG_FILE.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(max(0, size - LOG_TAIL_BYTES))
+            data = stream.read()
+    except FileNotFoundError:
+        return []
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if size > LOG_TAIL_BYTES and lines:
+        lines = lines[1:]   # first line is probably cut off mid-way
+    return lines[-LOG_TAIL_LINES:]
+
+
 @dashboard_app.route("/api/logs")
 def api_logs():
     try:
-        with LOG_HANDLER.lock:
-            LOG_HANDLER.flush()
-            if LOG_FILE.exists():
-                with LOG_FILE.open("r", encoding="utf-8", errors="replace") as stream:
-                    lines = deque(stream, maxlen=50)
-            else:
-                lines = []
+        lines = read_log_tail()
         response = jsonify({"logs": [line.strip() for line in lines] or
                             ["Waiting for power quality events or anomalies..."]})
         response.headers["Cache-Control"] = "no-store"
@@ -1575,9 +1569,10 @@ def api_clear_logs():
 
 @dashboard_app.route("/plot.png")
 def plot_png():
-    global web_shared_state_ref
     if web_shared_state_ref:
         with web_shared_state_ref["lock"]:
+            # lets the main loop skip rendering when nobody is viewing the dashboard
+            web_shared_state_ref["state"]["last_plot_request_monotonic"] = time.monotonic()
             img_bytes = web_shared_state_ref["state"].get("plot_image_bytes")
             if img_bytes:
                 return Response(
@@ -1627,21 +1622,18 @@ def create_shared_state():
             "message": "Waiting for internet/time check...",
             "error": None,
         },
-        "times": deque(),
-        "values": [deque(), deque(), deque()],
-        "crossings": deque(),
+        # only the most recent TRIGGER_BUFFER_SIZE samples are used (live preview fallback)
+        "times": deque(maxlen=TRIGGER_BUFFER_SIZE),
+        "values": [deque(maxlen=TRIGGER_BUFFER_SIZE) for _ in range(3)],
         "triggered_blocks": deque(maxlen=AVERAGE_BLOCK_COUNT),
         "current_block": None,
         "last_sample_monotonic": None,
         "last_crossing_monotonic": None,
-        "frequency": None,
         "latest_metrics": {},
         "plot_image_bytes": None,
+        "last_plot_request_monotonic": None,
         "worker_error": None,
         "plot_error": None,
-        "last_status": None,
-        "valid_sample_count": 0,
-        "waveform_state": "Waiting for ADC data...",
     }
 
 
@@ -1655,13 +1647,8 @@ def build_status_payload(state, now):
         "calibration": dict(state["calibration_status"]),
         "network": dict(state["network_status"]),
         "pi_time": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "sample_age_s": age,
         "is_stale": age is None or age > STALE_TIMEOUT_SECONDS,
         "worker_error": state.get("worker_error"),
-        "plot_error": state.get("plot_error"),
-        "last_status": state.get("last_status"),
-        "valid_sample_count": state.get("valid_sample_count", 0),
-        "waveform_state": state.get("waveform_state", "Waiting for ADC data..."),
     })
     if payload["is_stale"] or crossing_age is None or crossing_age > CROSSING_TIMEOUT_SECONDS:
         payload["frequency"] = None
@@ -1735,9 +1722,12 @@ def main() -> int:
         stop_event.set()
 
     previous_sigint_handler = signal.getsignal(signal.SIGINT)
+    previous_sigterm_handler = signal.getsignal(signal.SIGTERM)
 
     try:
+        # SIGTERM too, so `systemctl stop` / `kill` still run the hardware cleanup below
         signal.signal(signal.SIGINT, request_shutdown)
+        signal.signal(signal.SIGTERM, request_shutdown)
 
         reset = DigitalOutputDevice(RST_BCM, initial_value=True)
         xen = DigitalOutputDevice(XEN_BCM, initial_value=False)
@@ -1817,6 +1807,17 @@ def main() -> int:
             now = time.monotonic()
 
             if now - last_plot_update >= PLOT_REFRESH_SECONDS:
+                last_plot_update = now
+                with data_lock:
+                    last_request = shared_state["last_plot_request_monotonic"]
+                    has_image = shared_state["plot_image_bytes"] is not None
+                # Rendering holds the GIL for tens of ms and can starve SPI polling,
+                # so only render while a browser is viewing (plus once at startup).
+                if has_image and (last_request is None
+                                  or now - last_request > PLOT_VIEWER_TIMEOUT_SECONDS):
+                    time.sleep(0.01)
+                    continue
+
                 with data_lock:
                     snapshot = {
                         "triggered_blocks": list(shared_state["triggered_blocks"]),
@@ -1839,7 +1840,6 @@ def main() -> int:
                         image_bytes = buf.getvalue()
                     with data_lock:
                         shared_state["plot_image_bytes"] = image_bytes
-                        shared_state["waveform_state"] = mode
                         shared_state["plot_error"] = None
                 except Exception as exc:
                     with data_lock:
@@ -1848,8 +1848,6 @@ def main() -> int:
                     if str(exc) != previous_error:
                         logging.exception("Waveform rendering exception")
                         print(f"Waveform rendering error: {exc}", file=sys.stderr)
-
-                last_plot_update = now
 
             time.sleep(0.01)
 
@@ -1898,6 +1896,7 @@ def main() -> int:
             pass
 
         signal.signal(signal.SIGINT, previous_sigint_handler)
+        signal.signal(signal.SIGTERM, previous_sigterm_handler)
 
 if __name__ == "__main__":
     raise SystemExit(main())
