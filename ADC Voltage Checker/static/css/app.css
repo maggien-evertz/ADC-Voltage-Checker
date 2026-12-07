@@ -148,6 +148,31 @@ dialog h3 { margin-top: 0; }
 
 .logbox { background: #090d16; color: #7dd3fc; font-family: Consolas, monospace; font-size: 12px; padding: 0.6rem; height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; border: 1px solid #334155; }
 
+/* ---------------------------------------------------------------- help panel and walkthrough (js/help.js) */
+.help-btn .help-q { display: inline-grid; place-items: center; width: 1.2rem; height: 1.2rem; border-radius: 50%; background: var(--accent); color: #0d0d0d; font-weight: 700; font-size: 0.85rem; }
+.help-shade { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); z-index: 50; }
+.help-panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(680px, 100vw); background: #161616; border-left: 2px solid var(--border); z-index: 51; display: flex; flex-direction: column; box-shadow: -8px 0 24px rgba(0, 0, 0, 0.5); }
+.help-head { display: flex; align-items: center; gap: 0.75rem; padding: 0.7rem 1rem; border-bottom: 1px solid var(--border); }
+.help-head h2 { margin: 0; font-size: 1.3rem; color: var(--text-strong); flex: 1; }
+.help-body { overflow: auto; padding: 0.4rem 1.1rem 1.5rem; line-height: 1.45; }
+.help-body h3 { color: var(--accent); font-size: 0.95rem; text-transform: uppercase; letter-spacing: 0.6px; margin: 1.3rem 0 0.5rem; border-bottom: 1px solid var(--border-soft); padding-bottom: 0.3rem; }
+.help-body p, .help-body li { color: var(--text); font-size: 0.92rem; }
+.help-body ul { padding-left: 1.2rem; margin: 0.3rem 0; }
+.help-body li { margin: 0.25rem 0; }
+.help-lead { margin-top: 0; }
+.help-table { font-size: 0.85rem; margin: 0.4rem 0; }
+.help-table td { vertical-align: top; border-bottom: 1px solid #2a2a2a; }
+.help-table td:first-child { white-space: nowrap; }
+.help-table td:nth-child(3) { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--text-strong); }
+.help-table small { color: var(--faint); }
+.help-table tbody tr:hover td { background: none; }
+
+.tour-spot { position: fixed; z-index: 60; border: 2px solid var(--accent); border-radius: 6px; box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.65); pointer-events: none; transition: all 0.25s ease; }
+.tour-box { position: fixed; z-index: 61; width: min(380px, calc(100vw - 16px)); background: #1b1b1b; border: 2px solid var(--accent); border-radius: 8px; padding: 0.8rem 1rem; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.6); transition: top 0.25s ease, left 0.25s ease; }
+.tour-box h3 { margin: 0.1rem 0 0.4rem; color: var(--text-strong); font-size: 1.1rem; }
+.tour-box p { margin: 0 0 0.8rem; font-size: 0.92rem; line-height: 1.45; }
+.tour-count { font-size: 0.75rem; color: var(--accent); font-weight: 700; letter-spacing: 0.6px; }
+
 /* ---------------------------------------------------------------- charts */
 .chart { width: 100%; min-height: 160px; position: relative; }
 .chart.tall { height: 320px; }

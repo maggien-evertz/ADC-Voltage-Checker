@@ -42,6 +42,11 @@ is untouched; don't run both at once (they share the SPI bus and GPIOs).
 | `/playback` Playback | day timeline, event list, player (play/pause/scrub/speed), CSV and Asterion export, "Keep" flag |
 | `/settings` Settings | calibration, nominal voltage and event limits, retention, Pi date/time and NTP, system status, log |
 
+Every page except the wall display has a **Help** button (top right). It explains
+the nominal baseline and each event type with the live thresholds, the
+measurements, recording and export. **Start walkthrough** steps through each part
+of the current page (←/→ or Next/Back, Esc to stop).
+
 ## How it measures
 
 * CH0 = Line-to-ground, CH1 = Neutral-to-ground (CH2 is not used).
@@ -92,3 +97,4 @@ default 200 V = 282.8 V).
 | `pqmon/logs.py` | daily log files, log export/clear |
 | `pqmon/web.py` | Flask routes / JSON API |
 | `static/` | the pages (`*.html`, `js/`, `css/`), uPlot charts and Barlow font |
+| `static/js/help.js` | Help button, help panel and page walkthroughs |

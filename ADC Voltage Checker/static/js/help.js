@@ -1,0 +1,276 @@
+/* Help button (top right of every page): a help panel that explains the nominal
+   baseline, the event criteria with the live thresholds and each part of the
+   page, plus a step-by-step walkthrough of the current page. */
+"use strict";
+
+(function () {
+	const PAGE = { "/": "dashboard", "/playback": "playback", "/settings": "settings" }[location.pathname.replace(/\/$/, "") || "/"] || "dashboard";
+
+	// ============================================================== walkthrough steps per page
+	// el: CSS selector; card: highlight the surrounding card instead of the element itself
+	const TOURS = {
+		dashboard: [
+			{ el: ".nav", title: "Pages", text: "<b>Dashboard</b> shows the live power. <b>Playback</b> replays recorded events and the continuous recording. <b>Settings</b> holds calibration, the nominal voltage and the event limits." },
+			{ el: ".pills", title: "Status", text: "<b>Monitoring</b> means samples are arriving from the ADC. <b>REC</b> shows the continuous recording is running. <b>Capturing event</b> appears while an event is being recorded at full rate." },
+			{ el: "#clock", title: "Pi time", text: "All times on these pages are the Raspberry Pi's local time, not your computer's." },
+			{ el: "#status-tile", title: "Line-Neutral voltage", text: "The main reading: Line-Neutral RMS voltage, refreshed every half cycle. The state word and coloured edge change to <b>SAG</b>, <b>SWELL</b> or <b>INTERRUPTION</b> while an event is happening." },
+			{ el: ".pctbar-wrap", title: "% of nominal", text: "The bar shows the voltage as a percentage of the nominal voltage. The marks are the interruption, sag and swell limits, so you can see how close the supply is to an event." },
+			{ el: "#v-freq", card: ".tile", title: "Frequency", text: "Measured from the zero crossings of the waveform and averaged over the last 10 cycles." },
+			{ el: "#v-ng", card: ".tile", title: "Neutral-Ground", text: "Voltage between neutral and ground (CH1). Normally only a few volts on wall power. A high value can mean a wiring or neutral problem and raises a <b>Neutral-Ground High</b> event." },
+			{ el: "#v-lg", card: ".tile", title: "Line-Ground", text: "Voltage between line and ground (CH0). Line-Neutral is calculated as Line-Ground minus Neutral-Ground." },
+			{ el: "#scope-chart", card: ".card", title: "Live waveform", text: "Three cycles of the actual waveform at full rate, starting at a rising zero crossing so it stays still. The red dashed lines are the spike limit." },
+			{ el: "#event-list", card: ".card", title: "Recent events", text: "The latest events. An event that is still happening pulses. Click <b>Play</b> to replay one in Playback, or <b>Ack</b> to mark it as seen (the wall display only lists events that haven't been acknowledged)." },
+			{ el: "#rms-chart", card: ".card", title: "RMS voltage trend", text: "The last 10 minutes of Line-Neutral RMS (min/max per 50 ms) with the sag and swell limits drawn in." },
+			{ el: "#freq-chart", card: ".card", title: "Frequency trend", text: "The last 10 minutes of frequency." },
+			{ el: "#counts", card: ".card", title: "Today's events", text: "How many events of each type happened since midnight (Pi time)." },
+			{ el: ".topbar .actions a", title: "Wall display", text: "Opens a large-text version of this page in a new tab, for a dedicated monitor. Use its <b>Fullscreen</b> button (or press F) there." },
+			{ el: "#help-btn", title: "Help", text: "Open this any time for the event criteria, the live thresholds and this walkthrough." },
+		],
+		playback: [
+			{ el: "#day-chart", card: ".card", title: "Timeline", text: "One day of Line-Neutral RMS (min/max per minute) with events marked. Use the arrows or the date box to change day. <b>Click anywhere</b> to play that moment from the continuous recording." },
+			{ el: "#player", title: "Player", text: "Plays the selected event or moment. Events play from the full-rate clip (about 8000 samples/s, 2 s before and after the event); timeline moments play from the continuous recording (about 600 samples/s)." },
+			{ el: ".player-controls", title: "Controls", text: "Play/pause, step one cycle back or forward (← / → keys), choose the speed and drag the scrub bar. Slow speeds like 0.05× let you watch the waveform change cycle by cycle.", optional: true },
+			{ el: ".readouts", title: "Readouts", text: "The values at the playhead: RMS of the cycle, % of nominal, frequency and the instantaneous voltage.", optional: true },
+			{ el: "#pb-scope", title: "Waveform", text: "Three cycles around the playhead (white dashed line).", optional: true },
+			{ el: "#pb-rms", title: "RMS and frequency", text: "RMS and frequency over the whole clip. The coloured dashed lines mark where the event starts and ends. Click to jump there.", optional: true },
+			{ el: "#pb-actions", title: "Export", text: "<b>Export CSV</b> and <b>Export ABW</b> download the event's worst cycle as one 1024-point waveform file for the Asterion's Virtual Panels.", optional: true },
+			{ el: "#ev-rows", card: ".card", title: "Events", text: "Every event of the chosen day. Filter by type, tick <b>Keep</b> to protect an event from the 30-day cleanup, click <b>Play</b> to load it, or export it for the Asterion." },
+		],
+		settings: [
+			{ el: "#cal-btn", card: ".card", title: "Calibration", text: "Feed a known, steady voltage (e.g. the Asterion at 120.0 V), type the true Line-Neutral value and click <b>Calibrate</b>. Both channel ratios are scaled together." },
+			{ el: "[data-setting=nominal_v]", card: ".card", title: "Nominal & event limits", text: "The nominal voltage and frequency are the baseline that every percentage is measured against. The limits below decide what counts as a sag, swell, interruption, spike or Neutral-Ground High." },
+			{ el: "#nominal-btn", title: "Use current reading as nominal", text: "Averages the last 2 seconds of Line-Neutral RMS and puts it in the nominal voltage box. Only do this while the supply is steady and normal." },
+			{ el: "[data-setting=retention_days]", card: ".card", title: "Recording & storage", text: "How long recordings are kept (events marked <b>Keep</b> are never deleted), the free-space guard, the Asterion voltage range used to scale exports and the name shown in the header." },
+			{ el: "#system-stats", card: ".card", title: "System", text: "The sample reader, measured sample rate, samples read, missed samples and running time. A climbing missed count means the Pi is too busy to read every sample." },
+			{ el: "#save-btn", title: "Save settings", text: "Changes to the boxes above only take effect after you click <b>Save settings</b>." },
+			{ el: "#pi-time", card: ".card", title: "Pi date & time", text: "The Pi's clock stamps every event and recording. Sync it over the internet (NTP) or set it by hand if the network blocks NTP." },
+			{ el: "#log-box", card: ".card", title: "Log", text: "Events and errors as text. Export the full log as .txt or .csv, or clear it." },
+		],
+	};
+
+	// ============================================================== help panel content
+	const PAGE_HELP = {
+		dashboard: `
+			<p>The top tile is the <b>Line-Neutral voltage</b> with its state (Normal, Sag, Swell, Interruption) and a bar showing it as a % of nominal with the event limits marked.
+			Next to it are <b>Frequency</b>, <b>Neutral-Ground</b> (CH1) and <b>Line-Ground</b> (CH0).</p>
+			<p>The <b>Live Waveform</b> shows 3 real cycles at full rate. <b>Events</b> lists the latest events; click one to replay it.
+			The <b>RMS Voltage</b> and <b>Frequency</b> charts show the last 10 minutes, and <b>Today's Events</b> counts each type since midnight.</p>
+			<p><b>Open Wall Display</b> opens a large-text page for a dedicated monitor, with a Fullscreen button.</p>`,
+		playback: `
+			<p>The <b>Timeline</b> shows one day; click it to play that moment from the continuous recording (about 600 samples/s).
+			Click <b>Play</b> on an event to load its full-rate clip (about 8000 samples/s, from 2 s before to 2 s after the event).</p>
+			<p>In the <b>Player</b>, use Play/Pause, the one-cycle step buttons (or ← / →), the speed list and the scrub bar. Click the RMS or frequency chart to jump.</p>
+			<p>Tick <b>Keep</b> to protect an event from the automatic cleanup. <b>Export CSV</b> / <b>Export ABW</b> save the event's worst cycle as a waveform file for the Asterion.</p>`,
+		settings: `
+			<p><b>Calibration</b> sets the divider ratios so the readings match a known voltage. <b>Nominal &amp; Event Limits</b> set the baseline and the event thresholds.
+			<b>Recording &amp; Storage</b> sets how long data is kept and the Asterion export range. Click <b>Save settings</b> to apply changes.</p>
+			<p><b>Pi Date &amp; Time</b> keeps the timestamps correct and the <b>Log</b> lists events and errors.</p>`,
+	};
+
+	const pct = (p, nominal) => `${(nominal * p / 100).toFixed(1)} V`;
+
+	function criteria(c) {
+		const n = c.nominal_v;
+		const peak = (c.spike_pct / 100 * n * Math.SQRT2).toFixed(0);
+		const h = c.hysteresis_pct;
+		return `
+			<p class="help-lead">All limits are a percentage of the <b>nominal baseline</b> and are checked on the Line-Neutral RMS of each cycle, refreshed every half cycle
+				(the U<sub>rms(1/2)</sub> method of IEC 61000-4-30). The percentages follow the EN 50160 power quality criteria. Values below are the live settings.</p>
+			<table class="help-table">
+				<thead><tr><th>Event</th><th>Starts when</th><th>Live threshold</th><th>Ends when</th></tr></thead>
+				<tbody>
+					<tr><td><b>Nominal baseline</b><br><small>V<sub>nom</sub></small></td>
+						<td colspan="3">The normal supply voltage: <b>${PQ.num(n, 1)} V, ${PQ.num(c.nominal_hz, 0)} Hz</b>. It is a fixed value set on the Settings page
+						(typed in, or "Use current reading as nominal", which averages 2 s of the live reading). It does not adapt by itself, so set it again if the supply changes.</td></tr>
+					<tr><td><span class="tag SAG">Sag</span><br><small>(dip)</small></td>
+						<td>RMS drops below <b>${c.sag_pct}%</b> but stays at or above ${c.interruption_pct}%</td>
+						<td>${pct(c.interruption_pct, n)} ≤ V &lt; ${pct(c.sag_pct, n)}</td>
+						<td>RMS is back above ${c.sag_pct + h}% (${pct(c.sag_pct + h, n)})</td></tr>
+					<tr><td><span class="tag SWELL">Swell</span></td>
+						<td>RMS rises above <b>${c.swell_pct}%</b></td>
+						<td>V &gt; ${pct(c.swell_pct, n)}</td>
+						<td>RMS is back below ${c.swell_pct - h}% (${pct(c.swell_pct - h, n)})</td></tr>
+					<tr><td><span class="tag INTERRUPTION">Interruption</span></td>
+						<td>RMS drops below <b>${c.interruption_pct}%</b>. A sag that falls this low becomes an interruption.</td>
+						<td>V &lt; ${pct(c.interruption_pct, n)}</td>
+						<td>RMS is back above ${c.sag_pct + h}% (${pct(c.sag_pct + h, n)})</td></tr>
+					<tr><td><span class="tag SPIKE">Spike</span></td>
+						<td>The instantaneous Line-Neutral voltage goes above <b>${c.spike_pct}%</b> of the nominal peak (V<sub>nom</sub> × √2). A large spike can also show up as a short swell.</td>
+						<td>|V| &gt; ${peak} V peak</td>
+						<td>Short transient, logged once</td></tr>
+					<tr><td><span class="tag NG_HIGH">Neutral-Ground High</span></td>
+						<td>Neutral-Ground RMS rises above <b>${PQ.num(c.ng_warn_v, 1)} V</b>. Usually points to a wiring, neutral or load-balance problem.</td>
+						<td>V<sub>N-G</sub> &gt; ${PQ.num(c.ng_warn_v, 1)} V</td>
+						<td>Back below ${PQ.num(0.8 * c.ng_warn_v, 1)} V</td></tr>
+				</tbody>
+			</table>
+			<p class="hint"><b>Hysteresis (${h}%):</b> an event only ends once the voltage is back inside the limit by this margin, so a voltage hovering right at a limit doesn't start and stop dozens of events.</p>`;
+	}
+
+	const GENERAL = `
+		<h3>Measurements</h3>
+		<ul>
+			<li><b>Line-Ground</b> is CH0 and <b>Neutral-Ground</b> is CH1 of the ADC, each scaled by its divider ratio (Settings → Calibration).</li>
+			<li><b>Line-Neutral</b> = Line-Ground − Neutral-Ground. This is the voltage the equipment sees and the one every event (except Neutral-Ground High) is based on.</li>
+			<li><b>RMS</b> is calculated over one full cycle and refreshed every half cycle, so a dip as short as half a cycle is caught.</li>
+			<li><b>Frequency</b> comes from the rising zero crossings of the waveform, averaged over 10 cycles.</li>
+			<li>The ADC samples at about <b>8000 samples/s</b> (about 133 per 60 Hz cycle).</li>
+		</ul>
+		<h3>Recording</h3>
+		<ul>
+			<li>The waveform is recorded <b>all the time at about 600 samples/s</b>, so any moment can be replayed from the Playback timeline.</li>
+			<li>Each event is also saved at the <b>full rate</b>, from 2 s before it starts to 2 s after it ends (up to 60 s).</li>
+			<li>Recordings older than <b>30 days</b> are deleted automatically, except events marked <b>Keep</b>.</li>
+		</ul>
+		<h3>Asterion export</h3>
+		<ul>
+			<li><b>Export CSV</b> / <b>Export ABW</b> on an event save its worst cycle as one 1024-point waveform file, named by date, time and event type,
+				in the same format as Virtual Panels' Arbitrary Waveform files.</li>
+			<li>Values are scaled to the Asterion voltage range set in Settings (1.0 = range × √2 peak).</li>
+		</ul>`;
+
+	// ============================================================== build the button and panel
+	function build() {
+		const topbar = document.querySelector(".topbar");
+		if (!topbar) return;
+		const button = document.createElement("button");
+		button.className = "btn help-btn";
+		button.id = "help-btn";
+		button.type = "button";
+		button.title = "Help: event criteria, live thresholds and a walkthrough of this page";
+		button.innerHTML = '<span class="help-q">?</span> Help';
+		topbar.appendChild(button);
+
+		const panel = document.createElement("aside");
+		panel.className = "help-panel";
+		panel.hidden = true;
+		panel.setAttribute("role", "dialog");
+		panel.setAttribute("aria-label", "Help");
+		panel.innerHTML = `
+			<div class="help-head">
+				<h2>Help</h2>
+				<button class="btn primary" id="help-tour" type="button">▶ Start walkthrough</button>
+				<button class="btn sm help-close" type="button" title="Close (Esc)">✕</button>
+			</div>
+			<div class="help-body">
+				<h3>Power quality disruption criteria &amp; live thresholds</h3>
+				<div id="help-criteria"><p class="hint">Loading the current settings...</p></div>
+				<h3>This page</h3>
+				${PAGE_HELP[PAGE]}
+				${GENERAL}
+			</div>`;
+		document.body.appendChild(panel);
+		const shade = document.createElement("div");
+		shade.className = "help-shade";
+		shade.hidden = true;
+		document.body.appendChild(shade);
+
+		const close = () => { panel.hidden = true; shade.hidden = true; };
+		const open = async () => {
+			panel.hidden = false;
+			shade.hidden = false;
+			try {
+				const { settings } = await PQ.api("/api/settings");
+				document.getElementById("help-criteria").innerHTML = criteria(settings);
+			} catch (err) {
+				document.getElementById("help-criteria").innerHTML = `<p class="msg err">Couldn't load the current settings: ${PQ.esc(err.message)}</p>`;
+			}
+		};
+		button.onclick = () => (panel.hidden ? open() : close());
+		shade.onclick = close;
+		panel.querySelector(".help-close").onclick = close;
+		panel.querySelector("#help-tour").onclick = () => { close(); startTour(); };
+		document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !panel.hidden) close(); });
+	}
+
+	// ============================================================== walkthrough
+	let tour = null;
+
+	function startTour() {
+		const steps = TOURS[PAGE].map((s) => {
+			let el = document.querySelector(s.el);
+			if (el && s.card) el = el.closest(s.card) || el;
+			return { ...s, node: el };
+		}).filter((s) => s.node && s.node.getClientRects().length);   // skip parts that aren't shown right now
+		if (!steps.length) return;
+
+		const spot = document.createElement("div");
+		spot.className = "tour-spot";
+		const box = document.createElement("div");
+		box.className = "tour-box";
+		box.setAttribute("role", "dialog");
+		document.body.append(spot, box);
+		tour = { steps, index: 0, spot, box };
+
+		box.addEventListener("click", (e) => {
+			const action = e.target.dataset.tour;
+			if (action === "next") go(tour.index + 1);
+			else if (action === "back") go(tour.index - 1);
+			else if (action === "end") endTour();
+		});
+		window.addEventListener("resize", place);
+		window.addEventListener("scroll", place, true);
+		document.addEventListener("keydown", tourKeys, true);
+		go(0);
+	}
+
+	function tourKeys(e) {
+		if (!tour) return;
+		if (e.key === "Escape") endTour();
+		else if (e.key === "ArrowRight" || e.key === "Enter") go(tour.index + 1);
+		else if (e.key === "ArrowLeft") go(tour.index - 1);
+		else return;
+		e.preventDefault();
+		e.stopPropagation();       // keep the player's ←/→ shortcuts from firing too
+	}
+
+	function go(index) {
+		if (index < 0) return;
+		if (index >= tour.steps.length) return endTour();
+		tour.index = index;
+		const step = tour.steps[index];
+		const last = index === tour.steps.length - 1;
+		tour.box.innerHTML = `
+			<div class="tour-count">${index + 1} / ${tour.steps.length}</div>
+			<h3>${step.title}</h3>
+			<p>${step.text}</p>
+			<div class="btns">
+				<button class="btn sm" data-tour="end" type="button">Skip tour</button>
+				<span class="spacer"></span>
+				<button class="btn sm" data-tour="back" type="button" ${index === 0 ? "disabled" : ""}>◀ Back</button>
+				<button class="btn sm primary" data-tour="next" type="button">${last ? "Done" : "Next ▶"}</button>
+			</div>`;
+		step.node.scrollIntoView({ block: "center", behavior: "smooth" });
+		place();
+		setTimeout(place, 400);    // again once the smooth scroll has finished
+		tour.box.querySelector("[data-tour=next]").focus({ preventScroll: true });
+	}
+
+	function place() {
+		if (!tour) return;
+		const r = tour.steps[tour.index].node.getBoundingClientRect();
+		const pad = 6;
+		Object.assign(tour.spot.style, { left: `${r.left - pad}px`, top: `${r.top - pad}px`, width: `${r.width + 2 * pad}px`, height: `${r.height + 2 * pad}px` });
+		// the text box goes below the highlighted part, or above it if there's no room
+		const box = tour.box.getBoundingClientRect();
+		const margin = 14;
+		let top = r.bottom + pad + margin;
+		if (top + box.height > innerHeight - 8) top = r.top - pad - margin - box.height;
+		if (top < 8) top = Math.min(innerHeight - box.height - 8, Math.max(8, r.top + 8));
+		const left = Math.min(Math.max(8, r.left), innerWidth - box.width - 8);
+		Object.assign(tour.box.style, { left: `${left}px`, top: `${top}px` });
+	}
+
+	function endTour() {
+		if (!tour) return;
+		tour.spot.remove();
+		tour.box.remove();
+		window.removeEventListener("resize", place);
+		window.removeEventListener("scroll", place, true);
+		document.removeEventListener("keydown", tourKeys, true);
+		tour = null;
+	}
+
+	PQ.startTour = startTour;
+	document.addEventListener("DOMContentLoaded", build);
+})();
