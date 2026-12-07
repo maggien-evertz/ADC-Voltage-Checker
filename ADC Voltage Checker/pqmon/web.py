@@ -193,19 +193,11 @@ def create_app(ctx):
             "freq": {"t": wave_list(f_t, 5), "v": wave_list(freq, 4)},
         })
 
-    @app.get("/api/events/<event_id>/clip.csv")
-    def event_clip_csv(event_id):
-        event, clip = event_and_clip(event_id)
-        rate, lg, ng = clip["rate"], clip["lg"], clip["ng"]
-        rows = ([f"{i / rate:.6f}", f"{lg[i] - ng[i]:.2f}", f"{lg[i]:.2f}", f"{ng[i]:.2f}"] for i in range(len(lg)))
-        return csv_download(rows, ["time_s", "line_neutral_v", "line_ground_v", "neutral_ground_v"],
-                            f"event_{event_id}.csv")
-
-    @app.get("/api/events/<event_id>/asterion.zip")
-    def event_asterion(event_id):
+    @app.get("/api/events/<event_id>/export")
+    def event_export(event_id):
         event, clip = event_and_clip(event_id)
         content, filename = build_export(event, clip, settings.snapshot(), request.args.get("format", "abw"))
-        return Response(content, mimetype="application/zip", headers={
+        return Response(content.encode("ascii"), mimetype="text/plain", headers={
             "Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"})
 
     # ---------------------------------------------------------------- continuous recording

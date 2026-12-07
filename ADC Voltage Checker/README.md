@@ -68,13 +68,13 @@ their clips). If free space drops below 2 GB the oldest recording goes first.
 
 ## Asterion export
 
-Playback -> an event -> **Asterion .csv** or **Asterion .abw** downloads a zip
-containing only the waveform files in that format, numbered in the order they
-first occur in the event (e.g. `EABCD_01.abw` = normal cycle, `EABCD_02.abw` =
-the sag). Each is one cycle in Virtual Panels' format: 1024 lines of
-`degrees,value` (value 1.0 = full-scale peak of the range set under Settings ->
-"Asterion voltage range", default 200 V = 282.8 V), matching the files Virtual
-Panels 1.5.8 saves. Cycles that look alike share one file (at most 50 per event).
+Playback -> an event -> **Export CSV** or **Export ABW** downloads one file named
+after the event's date, time and type (e.g. `2026-12-04_14-32-05_Swell.abw`).
+It holds the event's worst cycle (deepest sag/interruption, highest swell,
+largest spike, highest N-G) in Virtual Panels' format, the same as `test.abw` /
+`test2.csv`: the file name, then 1024 lines of `degrees,value` (value 1.0 =
+full-scale peak of the range set under Settings -> "Asterion voltage range",
+default 200 V = 282.8 V).
 
 ## Code map
 

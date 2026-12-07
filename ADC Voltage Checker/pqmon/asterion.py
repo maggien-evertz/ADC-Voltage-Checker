@@ -1,26 +1,22 @@
-"""Export a recorded event so the AMETEK Asterion can replay it.
+"""Export a recorded event as one waveform file the AMETEK Asterion can replay.
 
 The Asterion's arbitrary waveforms are single cycles of 1024 points. Virtual
-Panels (Arbitrary Waveform Generation) saves/loads them as .abw or .csv text:
+Panels (Arbitrary Waveform Generation) loads them as .abw or .csv text, both
+with the same layout (see test.abw / test2.csv):
 
-    <file path>,  \r\n             first line
+    <file name>,  \r\n             first line
     0,0\r\n                        then 1024 lines "phase degrees,value"
     0,0.00613507779349364\r\n      degrees = round(i * 360 / 1024) (0..360)
     ...                            value normalized: 1.0 = full-scale peak of the
-                                   voltage range (200 V range -> 282.8 V)
+                                   voltage range (200 V range -> 282.8 V),
+                                   up to 15 significant digits
 
-A transient list then steps through waveforms with a duration for each step.
-So the event's Line-Neutral voltage is:
-
-  1. cut into cycles at rising zero crossings (nominal-length pieces where
-     there are no crossings, e.g. during an interruption)
-  2. resampled to 1024 points per cycle
-  3. grouped: cycles that look alike share one waveform, and runs of the same
-     waveform become one step, so the export fits 50 waveforms / 100 steps
+The export is the event's worst Line-Neutral cycle (deepest for a sag or
+interruption, highest for a swell, largest peak for a spike, highest N-G for
+Neutral-Ground High), cut at rising zero crossings and resampled to 1024 points.
 """
 
-import io
-import zipfile
+import time
 
 import numpy as np
 
@@ -28,27 +24,29 @@ from .config import SQRT2
 from .dsp import rising_crossings
 
 POINTS_PER_CYCLE = 1024
-MAX_WAVEFORMS = 50              # one Asterion waveform group
-MAX_STEPS = 100                 # Asterion transient list length
 DEGREES = [round(i * 360 / POINTS_PER_CYCLE) for i in range(POINTS_PER_CYCLE)]   # same rounding as Virtual Panels
+KIND_NAMES = {"SAG": "Sag", "SWELL": "Swell", "INTERRUPTION": "Interruption",
+              "SPIKE": "Spike", "NG_HIGH": "Neutral-Ground-High"}
 
 
-def abw_text(name, volts, full_scale_peak, extension="abw"):
-    """One waveform in Virtual Panels' .abw/.csv layout (values clipped to +/-1).
-    Both extensions have the same content; only the file name on line 1 differs."""
-    values = np.clip(np.asarray(volts) / full_scale_peak, -1.0, 1.0)
-    lines = [f"{name}.{extension},  "] + [f"{d},{_plain(v)}" for d, v in zip(DEGREES, values)]
+def waveform_text(filename, volts, full_scale_peak):
+    """One waveform in Virtual Panels' .abw/.csv layout (values clipped to +/-1)."""
+    values = np.clip(np.asarray(volts, dtype=np.float64) / full_scale_peak, -1.0, 1.0)
+    lines = [f"{filename},  "] + [f"{d},{_number(v)}" for d, v in zip(DEGREES, values)]
     return "\r\n".join(lines) + "\r\n"
 
 
-def _plain(value):
-    """Plain decimal like Virtual Panels writes (no 1e-16 notation, no -0)."""
-    text = f"{value:.12f}".rstrip("0").rstrip(".")
-    return "0" if text in ("", "-0", "-") else text
+def _number(value):
+    """15 significant digits written as a plain decimal, like Virtual Panels (no 1e-05, no -0)."""
+    text = f"{value:.15g}"
+    if "e" in text:
+        text = np.format_float_positional(float(text), trim="-")
+    return "0" if float(text) == 0 else text
 
 
 def split_cycles(ln, rate, nominal_v, nominal_hz):
-    """Cycle boundaries (fractional sample positions)."""
+    """Cycle boundaries (fractional sample positions); nominal-length pieces where
+    there are no zero crossings (e.g. during an interruption)."""
     period = rate / nominal_hz
     crossings = rising_crossings(ln, 0.05 * nominal_v * SQRT2)
     pos = float(crossings[0]) if len(crossings) else 0.0
@@ -63,68 +61,49 @@ def split_cycles(ln, rate, nominal_v, nominal_hz):
         pos = nxt
 
 
-def resample_cycles(ln, bounds):
-    index = np.arange(len(ln))
-    cycles = [np.interp(np.linspace(a, b, POINTS_PER_CYCLE, endpoint=False), index, ln)
-              for a, b in zip(bounds[:-1], bounds[1:])]
-    return np.array(cycles), np.diff(bounds)
-
-
-def group_cycles(cycles, tolerance):
-    """Greedy grouping: a cycle joins the first waveform within `tolerance` V RMS."""
-    labels, protos = [], []
-    for cycle in cycles:
-        if protos:
-            distance = np.sqrt(np.mean((np.array(protos) - cycle) ** 2, axis=1))
-            best = int(np.argmin(distance))
-            if distance[best] <= tolerance:
-                labels.append(best)
-                continue
-        protos.append(cycle)
-        labels.append(len(protos) - 1)
-    steps = []
-    for i, label in enumerate(labels):
-        if steps and steps[-1][0] == label:
-            steps[-1][1].append(i)
-        else:
-            steps.append((label, [i]))
-    return labels, len(protos), steps
-
-
-def build_export(event, clip, cfg, extension="abw"):
-    """Return (zip bytes, file name) for one event; waveforms as .abw or .csv."""
-    if extension not in ("abw", "csv"):
-        raise ValueError("Export format must be abw or csv.")
+def worst_cycle(event, clip, cfg):
+    """(start, end) sample positions of the cycle that best shows the event."""
     rate = clip["rate"]
     lg = clip["lg"].astype(np.float64)
     ng = clip["ng"].astype(np.float64)
     ln = lg - ng
-    nominal_v, nominal_hz = cfg["nominal_v"], cfg["nominal_hz"]
-    bounds = split_cycles(ln, rate, nominal_v, nominal_hz)
+    bounds = split_cycles(ln, rate, cfg["nominal_v"], cfg["nominal_hz"])
     if len(bounds) < 2:
         raise ValueError("The clip is too short to contain a full cycle.")
-    cycles, _ = resample_cycles(ln, bounds)
+    cycles = list(zip(bounds[:-1], bounds[1:]))
 
-    tolerance = 0.005 * nominal_v               # start at 0.5% of nominal (0.6 V at 120 V)
-    while True:
-        labels, count, steps = group_cycles(cycles, tolerance)
-        if count <= MAX_WAVEFORMS and len(steps) <= MAX_STEPS:
-            break
-        tolerance *= 1.4
+    # cycles whose middle falls inside the event (or the one nearest its start)
+    start = (event["t_start"] - clip["t0"]) * rate
+    end = (event["t_end"] - clip["t0"]) * rate if event.get("t_end") else len(ln)
+    middles = np.array([(a + b) / 2 for a, b in cycles])
+    inside = [i for i, m in enumerate(middles) if start <= m <= end]
+    if not inside:
+        inside = [int(np.argmin(np.abs(middles - start)))]
 
-    # each waveform = average of the cycles that use it; renumber in order of first use
-    order = []
-    for label, _ in steps:
-        if label not in order:
-            order.append(label)
-    tag = "E" + event["id"].replace("-", "")[-4:].upper()
-    names = {label: f"{tag}_{n + 1:02d}" for n, label in enumerate(order)}
-    waveforms = {names[label]: cycles[np.array(labels) == label].mean(axis=0) for label in order}
+    def rms(signal, i):
+        a, b = cycles[i]
+        piece = signal[int(a):max(int(b), int(a) + 1)]
+        return float(np.sqrt(np.mean(piece ** 2)))
 
-    # the zip holds only the waveform files, numbered in the order they first occur
+    kind = event["kind"]
+    if kind == "SWELL":
+        best = max(inside, key=lambda i: rms(ln, i))
+    elif kind == "SPIKE":
+        best = max(inside, key=lambda i: float(np.max(np.abs(ln[int(cycles[i][0]):int(cycles[i][1]) + 1]))))
+    elif kind == "NG_HIGH":
+        best = max(inside, key=lambda i: rms(ng, i))
+    else:                                       # SAG, INTERRUPTION
+        best = min(inside, key=lambda i: rms(ln, i))
+    return ln, cycles[best]
+
+
+def build_export(event, clip, cfg, extension="abw"):
+    """Return (file text, file name) for one event as a single .abw or .csv waveform."""
+    if extension not in ("abw", "csv"):
+        raise ValueError("Export format must be abw or csv.")
+    ln, (a, b) = worst_cycle(event, clip, cfg)
+    cycle = np.interp(np.linspace(a, b, POINTS_PER_CYCLE, endpoint=False), np.arange(len(ln)), ln)
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(event["t_start"]))
+    filename = f"{stamp}_{KIND_NAMES.get(event['kind'], event['kind'])}.{extension}"
     full_scale = cfg.get("asterion_range_v", 200.0) * SQRT2
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name, wave in waveforms.items():
-            archive.writestr(f"{name}.{extension}", abw_text(name, wave, full_scale, extension))
-    return buffer.getvalue(), f"asterion_{event['kind'].lower()}_{event['id']}_{extension}.zip"
+    return waveform_text(filename, cycle, full_scale), filename

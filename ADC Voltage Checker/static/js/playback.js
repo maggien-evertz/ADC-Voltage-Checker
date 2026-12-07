@@ -80,9 +80,8 @@
 				<td><input type="checkbox" data-keep ${e.keep ? "checked" : ""}></td>
 				<td class="btns">
 					<button class="btn sm" data-play>Play</button>
-					<button class="btn sm" data-csv>CSV</button>
-					<button class="btn sm" data-asterion="csv" title="Asterion waveforms as .csv">Asterion .csv</button>
-					<button class="btn sm" data-asterion="abw" title="Asterion waveforms as .abw">Asterion .abw</button>
+					<button class="btn sm" data-export="csv">Export CSV</button>
+					<button class="btn sm" data-export="abw">Export ABW</button>
 				</td>
 			</tr>`).join("") || `<tr><td colspan="6" class="hint">No events.</td></tr>`;
 	}
@@ -93,9 +92,8 @@
 		if (!row) return;
 		const id = row.dataset.id;
 		if (e.target.matches("[data-play]")) loadEvent(id);
-		else if (e.target.matches("[data-csv]")) PQ.download(`/api/events/${encodeURIComponent(id)}/clip.csv`);
-		else if (e.target.matches("[data-asterion]")) {
-			PQ.download(`/api/events/${encodeURIComponent(id)}/asterion.zip?format=${e.target.dataset.asterion}`);
+		else if (e.target.matches("[data-export]")) {
+			PQ.download(`/api/events/${encodeURIComponent(id)}/export?format=${e.target.dataset.export}`);
 		}
 		else if (e.target.matches("[data-keep]")) {
 			try {
@@ -193,9 +191,8 @@
 				start: d.t0, end: d.t0 + seg.ln.length / d.rate,
 			}, `${PQ.KIND_LABEL[e.kind] || e.kind} · ${PQ.fmtDateTime(e.t_start, true)}`,
 			`${PQ.worst(e)} · ${PQ.fmtDuration(e.duration_s)} · full rate ${Math.round(d.rate)} samples/s${d.truncated ? " · clip truncated at 60 s" : ""}`,
-			`<button class="btn sm" onclick="PQ.download('/api/events/${enc}/clip.csv')">Export CSV</button>
-			 <button class="btn sm primary" onclick="PQ.download('/api/events/${enc}/asterion.zip?format=csv')">Asterion .csv</button>
-			 <button class="btn sm primary" onclick="PQ.download('/api/events/${enc}/asterion.zip?format=abw')">Asterion .abw</button>`,
+			`<button class="btn sm primary" onclick="PQ.download('/api/events/${enc}/export?format=csv')">Export CSV</button>
+			 <button class="btn sm primary" onclick="PQ.download('/api/events/${enc}/export?format=abw')">Export ABW</button>`,
 			e.t_start - 0.25);
 			history.replaceState(null, "", `/playback?event=${enc}`);
 		} catch (err) {
