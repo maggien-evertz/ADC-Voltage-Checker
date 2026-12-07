@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Power Quality - Playback</title>
+	<link rel="stylesheet" href="/static/vendor/uPlot.min.css">
+	<link rel="stylesheet" href="/static/css/app.css">
+	<style>
+		.player-controls { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
+		.scrub { flex: 1; min-width: 200px; accent-color: var(--accent); }
+		.readouts { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.5rem; }
+		.readout { background: #1d1d1d; padding: 0.4rem 0.6rem; border-left: 3px solid var(--accent); }
+		.readout span { display: block; font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
+		.readout b { font-size: 1.25rem; color: #fff; font-variant-numeric: tabular-nums; }
+		.btn.play { min-width: 90px; justify-content: center; }
+		.empty { color: var(--faint); padding: 2rem; text-align: center; }
+	</style>
+</head>
+<body>
+	<header class="topbar">
+		<span class="brand" id="site-name">AC Power Quality Monitor</span>
+		<nav class="nav">
+			<a href="/">Dashboard</a>
+			<a href="/playback">Playback</a>
+			<a href="/settings">Settings</a>
+		</nav>
+		<div class="pills"></div>
+		<div class="clock" id="clock">--:--:--</div>
+	</header>
+
+	<main class="page">
+		<!-- day timeline -->
+		<section class="card">
+			<h2>Timeline <span class="sub">L-N RMS min/max per minute · click to play that moment from the continuous recording</span>
+				<span class="right">
+					<button class="btn sm" id="day-prev">◀</button>
+					<input type="date" id="day">
+					<button class="btn sm" id="day-next">▶</button>
+					<button class="btn sm" id="day-today">Today</button>
+				</span></h2>
+			<div class="chart short" id="day-chart"></div>
+			<p class="hint" id="day-msg"></p>
+		</section>
+
+		<!-- player -->
+		<section class="card" id="player">
+			<h2><span id="pb-title">Player</span> <span class="sub" id="pb-subtitle">Choose an event below or click the timeline</span>
+				<span class="right" id="pb-actions"></span></h2>
+			<div id="pb-body" hidden>
+				<div class="player-controls">
+					<button class="btn sm" id="pb-start" title="Back to the start">⏮</button>
+					<button class="btn sm" id="pb-back" title="Back one cycle (←)">◀|</button>
+					<button class="btn primary play" id="pb-play">▶ Play</button>
+					<button class="btn sm" id="pb-fwd" title="Forward one cycle (→)">|▶</button>
+					<label class="check">Speed
+						<select id="pb-speed">
+							<option value="0.02">0.02×</option><option value="0.05">0.05×</option><option value="0.1">0.1×</option>
+							<option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+							<option value="2">2×</option><option value="4">4×</option>
+						</select>
+					</label>
+					<input type="range" class="scrub" id="pb-scrub" min="0" max="10000" value="0">
+					<span id="pb-time" class="clock" style="font-size: 1.1rem">--</span>
+				</div>
+				<div class="readouts">
+					<div class="readout"><span>Time</span><b id="ro-time">--</b></div>
+					<div class="readout"><span>L-N RMS (cycle)</span><b id="ro-rms">--</b></div>
+					<div class="readout"><span>% of nominal</span><b id="ro-pct">--</b></div>
+					<div class="readout"><span>Frequency</span><b id="ro-freq">--</b></div>
+					<div class="readout"><span>L-N instantaneous</span><b id="ro-inst">--</b></div>
+				</div>
+				<div class="row wide-left">
+					<div>
+						<div class="legend-keys">Waveform around the playhead (3 cycles)
+							<span><i style="border-color: var(--series-ln)"></i>L-N</span>
+							<span><i style="border-color: var(--series-lg); border-top-style: dashed"></i>L-G</span>
+							<span><i style="border-color: var(--series-ng)"></i>N-G</span>
+						</div>
+						<div class="chart tall" id="pb-scope"></div>
+					</div>
+					<div style="display: flex; flex-direction: column; gap: 0.5rem">
+						<div class="legend-keys">RMS voltage — click to jump</div>
+						<div class="chart short" id="pb-rms"></div>
+						<div class="legend-keys">Frequency</div>
+						<div class="chart short" id="pb-freq"></div>
+					</div>
+				</div>
+			</div>
+			<div class="empty" id="pb-empty">Nothing loaded yet.</div>
+			<p class="msg" id="pb-msg"></p>
+		</section>
+
+		<!-- events of the day -->
+		<section class="card">
+			<h2>Events <span class="sub" id="ev-sub"></span>
+				<span class="right">
+					<select id="ev-kind">
+						<option value="">All types</option>
+						<option value="SAG">Sags</option><option value="SWELL">Swells</option>
+						<option value="INTERRUPTION">Interruptions</option><option value="SPIKE">Spikes</option>
+						<option value="NG_HIGH">Neutral-Ground High</option>
+					</select>
+					<label class="check"><input type="checkbox" id="ev-kept"> Kept only</label>
+				</span></h2>
+			<div class="table-wrap">
+				<table>
+					<thead><tr><th>Time</th><th>Type</th><th>Worst</th><th>Duration</th><th title="Kept events are never deleted by the 30-day cleanup">Keep</th><th></th></tr></thead>
+					<tbody id="ev-rows"></tbody>
+				</table>
+			</div>
+			<p class="hint">"Keep" protects an event and its waveform from the automatic cleanup. "Asterion .csv" / "Asterion .abw"
+				download a zip of the event's cycle waveforms (1024 points each) in that file type, ready to load in Virtual Panels.</p>
+		</section>
+	</main>
+
+	<script src="/static/vendor/uPlot.iife.min.js"></script>
+	<script src="/static/js/common.js"></script>
+	<script src="/static/js/charts.js"></script>
+	<script src="/static/js/playback.js"></script>
+</body>
+</html>

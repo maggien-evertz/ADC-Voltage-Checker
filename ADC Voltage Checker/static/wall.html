@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Power Quality - Wall Display</title>
+	<link rel="stylesheet" href="/static/vendor/uPlot.min.css">
+	<link rel="stylesheet" href="/static/css/app.css">
+	<style>
+		/* Full-screen, hands-off layout for a dedicated monitor. */
+		html, body { height: 100%; overflow: hidden; }
+		.wall { position: fixed; inset: 0; display: flex; flex-direction: column; padding: 0.8rem 1rem; gap: 0.8rem; }
+		.wall header { display: flex; align-items: center; gap: 1rem; }
+		.wall .site { display: flex; align-items: center; gap: 0.6rem; flex: 1; flex-wrap: wrap; }
+		.wall .site b { font-size: 1.5rem; color: #fff; letter-spacing: 0.5px; }
+		.wall .clock { font-size: 2.6rem; }
+		.wall .right { flex: 1; display: flex; justify-content: flex-end; gap: 0.8rem; align-items: center; }
+		.grid-wall { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 27%); gap: 0.8rem; }
+		.grid-wall.no-side { grid-template-columns: 1fr; }
+		.left, .side { display: flex; flex-direction: column; gap: 0.8rem; min-height: 0; }
+		.left .card { flex: 1 1 0; min-height: 0; }
+		.left .card.scope { flex-grow: 1.6; }
+		.card .chart { flex: 1; min-height: 0; }
+		.side .status-tile .value { font-size: 4rem; }
+		.side .status-tile .state { font-size: 1.6rem; }
+		.side .status-tile .sub { font-size: 1.05rem; }
+		.side .card.events-card { flex: 1; min-height: 0; }
+		.side .events { flex: 1; }
+		.kv { font-size: 1.05rem; }
+		.show-menu { position: relative; }
+		.drop { position: absolute; right: 0; top: calc(100% + 6px); z-index: 10; min-width: 240px; background: #1b1b1b; border: 2px solid var(--border); padding: 0.6rem 0.8rem; display: flex; flex-direction: column; gap: 0.5rem; box-shadow: 0 8px 24px rgba(0,0,0,0.6); }
+		.drop-title { font-size: 0.8rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); border-bottom: 1px solid var(--border-soft); padding-bottom: 0.4rem; }
+		.exit { color: var(--muted); font-size: 1.4rem; text-decoration: none; padding: 0 0.3rem; }
+	</style>
+</head>
+<body>
+	<div class="wall">
+		<header>
+			<div class="site"><b id="site-name">AC Power Quality Monitor</b><span class="pills" id="pills"></span></div>
+			<div class="clock" id="clock">--:--:--</div>
+			<div class="right">
+				<div class="show-menu" id="show-menu">
+					<button class="btn sm" id="menu-btn">Display Options ▾</button>
+					<div class="drop" id="drop" hidden>
+						<div class="drop-title">Panels on screen</div>
+						<div id="panel-checks"></div>
+						<p class="hint">Saved in this browser. Press F for fullscreen.</p>
+					</div>
+				</div>
+				<button class="btn sm" id="fs-btn">Fullscreen</button>
+				<a class="exit" href="/" title="Back to the dashboard (Esc)">✕</a>
+			</div>
+		</header>
+
+		<div class="grid-wall" id="grid">
+			<div class="left" id="left">
+				<section class="card scope" data-panel="scope">
+					<h2>Live Waveform — Line-Neutral
+						<span class="right legend-keys">
+							<span><i style="border-color: var(--series-ln)"></i>L-N</span>
+							<span><i style="border-color: var(--series-lg); border-top-style: dashed"></i>L-G</span>
+							<span><i style="border-color: var(--series-ng)"></i>N-G</span>
+						</span></h2>
+					<div class="chart" id="scope-chart"></div>
+				</section>
+				<section class="card" data-panel="rms">
+					<h2>RMS Voltage <span class="sub">last 10 minutes</span></h2>
+					<div class="chart" id="rms-chart"></div>
+				</section>
+				<section class="card" data-panel="freq">
+					<h2>Frequency <span class="sub">last 10 minutes</span></h2>
+					<div class="chart" id="freq-chart"></div>
+				</section>
+			</div>
+
+			<div class="side" id="side">
+				<div class="tile status-tile NODATA" id="status-tile" data-panel="status">
+					<div class="label">Line-Neutral Voltage</div>
+					<div class="state">NO DATA</div>
+					<div class="value">-- <small>V</small></div>
+					<div class="sub"></div>
+					<div class="pctbar-wrap">
+						<div class="pctbar">
+							<div class="fill"></div>
+							<div class="mark" data-limit="interruption_pct"><span></span></div>
+							<div class="mark" data-limit="sag_pct"><span></span></div>
+							<div class="mark" data-limit="swell_pct"><span></span></div>
+						</div>
+					</div>
+					<div class="flags"></div>
+				</div>
+				<section class="card" data-panel="metrics">
+					<h2>Measurements</h2>
+					<div class="kv"><span>Frequency</span><b id="v-freq">--</b></div>
+					<div class="kv"><span>Line-Ground</span><b id="v-lg">--</b></div>
+					<div class="kv"><span>Neutral-Ground</span><b id="v-ng">--</b></div>
+					<div class="kv"><span>Nominal</span><b id="v-nominal">--</b></div>
+					<div class="kv"><span>Sample rate</span><b id="v-rate">--</b></div>
+				</section>
+				<section class="card events-card" data-panel="events">
+					<h2>Unacknowledged Events <span class="right"><button class="btn sm" id="ack-all">Ack all</button></span></h2>
+					<div class="events" id="event-list"></div>
+				</section>
+				<section class="card" data-panel="counts">
+					<h2>Today</h2>
+					<div class="counts" id="counts"></div>
+				</section>
+			</div>
+		</div>
+	</div>
+
+	<script src="/static/vendor/uPlot.iife.min.js"></script>
+	<script src="/static/js/common.js"></script>
+	<script src="/static/js/charts.js"></script>
+	<script src="/static/js/live.js"></script>
+	<script>
+		"use strict";
+		const PANELS = [
+			["scope", "Live Waveform"], ["rms", "RMS Voltage"], ["freq", "Frequency"],
+			["status", "Voltage Status"], ["metrics", "Measurements"], ["events", "Unacknowledged Events"], ["counts", "Today's Counts"],
+		];
+		const KEY = "pqmon.wall.panels";
+		let shown = {};
+		try { shown = JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch (_) { shown = {}; }
+
+		function applyPanels() {
+			for (const [key] of PANELS) {
+				const el = document.querySelector(`[data-panel="${key}"]`);
+				el.hidden = shown[key] === false;
+			}
+			const sideEmpty = [...document.querySelectorAll("#side > [data-panel]")].every((el) => el.hidden);
+			const leftEmpty = [...document.querySelectorAll("#left > [data-panel]")].every((el) => el.hidden);
+			document.getElementById("side").hidden = sideEmpty;
+			document.getElementById("left").hidden = leftEmpty;
+			document.getElementById("grid").classList.toggle("no-side", sideEmpty || leftEmpty);
+		}
+		document.getElementById("panel-checks").innerHTML = PANELS.map(([key, label]) =>
+			`<label class="check"><input type="checkbox" data-key="${key}" ${shown[key] === false ? "" : "checked"}> ${label}</label>`).join("<br>");
+		document.getElementById("panel-checks").addEventListener("change", (e) => {
+			shown[e.target.dataset.key] = e.target.checked;
+			try { localStorage.setItem(KEY, JSON.stringify(shown)); } catch (_) {}
+			applyPanels();
+		});
+		applyPanels();
+
+		const drop = document.getElementById("drop");
+		document.getElementById("menu-btn").addEventListener("click", () => { drop.hidden = !drop.hidden; });
+		document.addEventListener("pointerdown", (e) => { if (!document.getElementById("show-menu").contains(e.target)) drop.hidden = true; });
+
+		// Browsers only allow fullscreen after a click or key press.
+		const fsBtn = document.getElementById("fs-btn");
+		async function toggleFullscreen() {
+			try {
+				if (document.fullscreenElement) await document.exitFullscreen();
+				else await document.documentElement.requestFullscreen();
+			} catch (_) { /* refused */ }
+		}
+		fsBtn.addEventListener("click", toggleFullscreen);
+		document.addEventListener("fullscreenchange", () => { fsBtn.textContent = document.fullscreenElement ? "Exit Fullscreen" : "Fullscreen"; });
+		document.addEventListener("keydown", (e) => {
+			if (e.key === "f" || e.key === "F") toggleFullscreen();
+			else if (e.key === "Escape" && !document.fullscreenElement) location.href = "/";
+		});
+
+		PQ.startLive({ eventSource: "unacked" });
+	</script>
+</body>
+</html>

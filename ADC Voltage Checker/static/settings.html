@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Power Quality - Settings</title>
+	<link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+	<header class="topbar">
+		<span class="brand" id="site-name">AC Power Quality Monitor</span>
+		<nav class="nav">
+			<a href="/">Dashboard</a>
+			<a href="/playback">Playback</a>
+			<a href="/settings">Settings</a>
+		</nav>
+		<div class="pills" id="pills"></div>
+		<div class="clock" id="clock">--:--:--</div>
+	</header>
+
+	<main class="page">
+		<section class="row">
+			<!-- calibration -->
+			<div class="card">
+				<h2>Calibration</h2>
+				<div class="kv"><span>Measured now (L-N RMS)</span><b id="cal-now">--</b></div>
+				<div class="kv"><span>Line-Ground / Neutral-Ground</span><b id="cal-lgng">--</b></div>
+				<div class="form-grid">
+					<label class="field">CH0 ratio (Line) <input type="number" step="0.1" data-setting="ratio_l"><small>real volts per ADC volt</small></label>
+					<label class="field">CH1 ratio (Neutral) <input type="number" step="0.1" data-setting="ratio_n"><small>real volts per ADC volt</small></label>
+				</div>
+				<p class="hint">Calibrate with a known voltage: feed the box a steady voltage (e.g. the Asterion at 120.0 V),
+					type the true Line-Neutral value and click Calibrate. Both ratios are scaled together.</p>
+				<div class="btns">
+					<label class="field">True L-N voltage <input type="number" step="0.01" id="cal-actual" placeholder="120.00" style="width: 8rem"></label>
+					<button class="btn primary" id="cal-btn" style="align-self: flex-end">Calibrate</button>
+				</div>
+				<p class="msg" id="cal-msg"></p>
+			</div>
+
+			<!-- nominal and limits -->
+			<div class="card">
+				<h2>Nominal &amp; Event Limits</h2>
+				<div class="form-grid">
+					<label class="field">Nominal voltage (V) <input type="number" step="0.1" data-setting="nominal_v"></label>
+					<label class="field">Nominal frequency (Hz) <input type="number" step="1" data-setting="nominal_hz"></label>
+					<label class="field">Sag below (%) <input type="number" step="0.5" data-setting="sag_pct"></label>
+					<label class="field">Swell above (%) <input type="number" step="0.5" data-setting="swell_pct"></label>
+					<label class="field">Interruption below (%) <input type="number" step="0.5" data-setting="interruption_pct"></label>
+					<label class="field">Hysteresis (%) <input type="number" step="0.5" data-setting="hysteresis_pct"><small>event ends this far back inside the limit</small></label>
+					<label class="field">Spike above (% of peak) <input type="number" step="1" data-setting="spike_pct"><small>instantaneous L-N vs nominal × √2</small></label>
+					<label class="field">Neutral-Ground warning (V) <input type="number" step="0.5" data-setting="ng_warn_v"></label>
+				</div>
+				<div class="btns"><button class="btn sm" id="nominal-btn">Use current reading as nominal</button></div>
+				<p class="msg" id="nominal-msg"></p>
+			</div>
+		</section>
+
+		<section class="row">
+			<!-- recording -->
+			<div class="card">
+				<h2>Recording &amp; Storage</h2>
+				<div class="form-grid">
+					<label class="field">Keep recordings (days) <input type="number" step="1" data-setting="retention_days"><small>"Keep"-marked events are never deleted</small></label>
+					<label class="field">Minimum free space (GB) <input type="number" step="0.5" data-setting="min_free_gb"><small>oldest recording deleted below this</small></label>
+					<label class="field">Asterion voltage range (V) <input type="number" step="1" data-setting="asterion_range_v"><small>for "Export for Asterion" (.abw scaling)</small></label>
+					<label class="field">Display name <input type="text" data-setting="site_name" maxlength="80"></label>
+				</div>
+				<div id="storage-stats"></div>
+			</div>
+
+			<!-- system -->
+			<div class="card">
+				<h2>System</h2>
+				<div id="system-stats"></div>
+			</div>
+		</section>
+
+		<div class="btns">
+			<span class="msg" id="save-msg"></span>
+			<span class="spacer"></span>
+			<button class="btn primary" id="save-btn">Save settings</button>
+		</div>
+
+		<section class="row">
+			<!-- Pi clock -->
+			<div class="card">
+				<h2>Pi Date &amp; Time</h2>
+				<div class="kv"><span>Pi time</span><b id="pi-time">--</b></div>
+				<div class="kv"><span>Time mode</span><b id="pi-mode">--</b></div>
+				<div class="kv"><span>Internet</span><b id="pi-net">--</b></div>
+				<div class="kv"><span>Last verified NTP sync</span><b id="pi-sync">--</b></div>
+				<p class="msg" id="net-msg"></p>
+				<div class="btns">
+					<button class="btn" id="sync-btn">Check internet &amp; sync time</button>
+					<button class="btn" id="manual-btn">Set date/time manually...</button>
+				</div>
+			</div>
+
+			<!-- log -->
+			<div class="card">
+				<h2>Log <span class="sub">events and errors, one file per day</span></h2>
+				<div class="logbox" id="log-box">Loading...</div>
+				<div class="btns">
+					<select id="log-format"><option value="txt">Text (.txt)</option><option value="csv">CSV (.csv)</option></select>
+					<button class="btn sm" id="log-export">Export full log</button>
+					<span class="spacer"></span>
+					<button class="btn sm danger" id="log-clear">Clear log...</button>
+				</div>
+				<p class="msg" id="log-msg"></p>
+			</div>
+		</section>
+	</main>
+
+	<dialog id="manual-dialog">
+		<h3>Set Pi date &amp; time</h3>
+		<p>Enter the time in the <strong>Pi's local timezone</strong>, not your computer's.</p>
+		<input type="datetime-local" id="manual-input" step="1" min="2000-01-01T00:00:00" max="2099-12-31T23:59:59" style="width: 100%">
+		<p class="hint"><strong>Warning:</strong> this changes the Pi's whole system clock and future log/recording timestamps.
+			Automatic NTP stays disabled (even after a restart) until you click "Check internet &amp; sync time".</p>
+		<p class="msg err" id="manual-msg"></p>
+		<div class="btns">
+			<span class="spacer"></span>
+			<button class="btn" id="manual-cancel">Cancel</button>
+			<button class="btn primary" id="manual-apply">Apply</button>
+		</div>
+	</dialog>
+
+	<script src="/static/js/common.js"></script>
+	<script src="/static/js/settings.js"></script>
+</body>
+</html>

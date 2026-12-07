@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Power Quality Monitor</title>
+	<link rel="stylesheet" href="/static/vendor/uPlot.min.css">
+	<link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+	<header class="topbar">
+		<span class="brand" id="site-name">AC Power Quality Monitor</span>
+		<nav class="nav">
+			<a href="/">Dashboard</a>
+			<a href="/playback">Playback</a>
+			<a href="/settings">Settings</a>
+		</nav>
+		<div class="pills" id="pills"></div>
+		<div class="clock" id="clock">--:--:--</div>
+		<div class="actions">
+			<a class="btn" href="/wall" target="_blank" rel="noopener" title="Opens in a new tab; use its Fullscreen button on the wall monitor">Open Wall Display ↗</a>
+		</div>
+	</header>
+
+	<main class="page">
+		<section class="tiles">
+			<div class="tile status-tile NODATA" id="status-tile">
+				<div class="label">Line-Neutral Voltage</div>
+				<div class="state">NO DATA</div>
+				<div class="value">-- <small>V L-N</small></div>
+				<div class="sub"></div>
+				<div class="pctbar-wrap">
+					<div class="pctbar">
+						<div class="fill"></div>
+						<div class="mark" data-limit="interruption_pct"><span></span></div>
+						<div class="mark" data-limit="sag_pct"><span></span></div>
+						<div class="mark" data-limit="swell_pct"><span></span></div>
+					</div>
+				</div>
+				<div class="flags"></div>
+			</div>
+			<div class="tile"><div class="label">Frequency</div><div class="value" id="v-freq">--</div><div class="sub">average of the last 10 cycles</div></div>
+			<div class="tile"><div class="label">Neutral-Ground</div><div class="value" id="v-ng">--</div><div class="sub">CH1 · normally a few volts</div></div>
+			<div class="tile"><div class="label">Line-Ground</div><div class="value" id="v-lg">--</div><div class="sub">CH0</div></div>
+		</section>
+
+		<section class="row wide-left">
+			<div class="card">
+				<h2>Live Waveform <span class="sub">3 cycles, starting at a rising zero crossing</span>
+					<span class="right legend-keys">
+						<span><i style="border-color: var(--series-ln)"></i>Line-Neutral</span>
+						<span><i style="border-color: var(--series-lg); border-top-style: dashed"></i>Line-Ground</span>
+						<span><i style="border-color: var(--series-ng)"></i>Neutral-Ground</span>
+					</span>
+				</h2>
+				<div class="chart tall" id="scope-chart"></div>
+			</div>
+			<div class="card">
+				<h2>Events <span class="right"><a class="btn sm" href="/playback">All events</a></span></h2>
+				<div class="events" id="event-list" style="max-height: 330px"></div>
+			</div>
+		</section>
+
+		<section class="row">
+			<div class="card">
+				<h2>RMS Voltage <span class="sub">last 10 minutes · min/max per 50 ms</span></h2>
+				<div class="chart mid" id="rms-chart"></div>
+			</div>
+			<div class="card">
+				<h2>Frequency <span class="sub">last 10 minutes</span></h2>
+				<div class="chart mid" id="freq-chart"></div>
+			</div>
+		</section>
+
+		<section class="card">
+			<h2>Today's Events <span class="sub">since midnight (Pi time)</span></h2>
+			<div class="counts" id="counts"></div>
+		</section>
+	</main>
+
+	<script src="/static/vendor/uPlot.iife.min.js"></script>
+	<script src="/static/js/common.js"></script>
+	<script src="/static/js/charts.js"></script>
+	<script src="/static/js/live.js"></script>
+	<script>PQ.startLive({ eventSource: "recent" });</script>
+</body>
+</html>
