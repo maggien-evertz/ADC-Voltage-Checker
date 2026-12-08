@@ -148,6 +148,14 @@ dialog h3 { margin-top: 0; }
 
 .logbox { background: #090d16; color: #7dd3fc; font-family: Consolas, monospace; font-size: 12px; padding: 0.6rem; height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; border: 1px solid #334155; }
 
+/* ---------------------------------------------------------------- pop-up message (PQ.toast) */
+.toast { position: fixed; top: 0.8rem; left: 50%; z-index: 80; transform: translate(-50%, -150%); opacity: 0; max-width: min(640px, calc(100vw - 2rem));
+	padding: 0.55rem 1.1rem; border-radius: 8px; font-weight: 600; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); pointer-events: none;
+	transition: transform 0.25s ease, opacity 0.25s ease; }
+.toast.show { transform: translate(-50%, 0); opacity: 1; }
+.toast.ok { background: #14532d; color: #dcfce7; border: 1px solid #22c55e; }
+.toast.err { background: #7f1d1d; color: #fee2e2; border: 1px solid #ef4444; }
+
 /* ---------------------------------------------------------------- help panel and walkthrough (js/help.js) */
 .help-btn .help-q { display: inline-grid; place-items: center; width: 1.2rem; height: 1.2rem; border-radius: 50%; background: var(--accent); color: #0d0d0d; font-weight: 700; font-size: 0.85rem; }
 .help-shade { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); z-index: 50; }

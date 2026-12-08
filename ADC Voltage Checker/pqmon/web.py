@@ -7,14 +7,17 @@ requests (the dashboard has no login; keep it on a trusted network).
 """
 
 import csv
+import hashlib
 import io
+import logging
 import math
+import re
 import secrets
 import time
 from datetime import datetime, timedelta
 
 import numpy as np
-from flask import Flask, Response, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request
 
 from . import logs
 from .asterion import build_export
@@ -84,6 +87,48 @@ def tz_offset_s():
     return datetime.now().astimezone().utcoffset().total_seconds()
 
 
+# ------------------------------------------------------------------ pages
+# Each page links ~6 script/style files. If the browser has to re-check all of them with
+# the Pi on every page switch, one stalled request (e.g. live.js) leaves the page at "--".
+# So links get "?v=<file time>": the browser keeps the file and never asks again, and a
+# changed file gets a new address, so updates still show up at once.
+STATIC_LINK = re.compile(r'((?:src|href)=")(/static/([^"?]+))(")')
+
+# Inline (needs no extra download): if a script/style still fails, or the page is stuck
+# loading after 8 s, reload once instead of sitting at "--" (at most once per 30 s).
+PAGE_GUARD = """<script>
+(function () {
+	var KEY = "pq.autoReload";
+	function reload() {
+		var last = +sessionStorage.getItem(KEY) || 0;
+		if (Date.now() - last < 30000) return;
+		sessionStorage.setItem(KEY, Date.now());
+		location.reload();
+	}
+	addEventListener("error", function (e) {
+		var t = e.target;
+		if (t && (t.tagName === "SCRIPT" || t.tagName === "LINK")) setTimeout(reload, 300);
+	}, true);
+	setTimeout(function () { if (document.readyState === "loading") reload(); }, 8000);
+})();
+</script>"""
+
+
+def render_page(name):
+    text = (STATIC_DIR / name).read_text(encoding="utf-8")
+
+    def version(match):
+        path = STATIC_DIR / match.group(3)
+        stamp = int(path.stat().st_mtime) if path.exists() else 0
+        return f"{match.group(1)}{match.group(2)}?v={stamp}{match.group(4)}"
+
+    text = STATIC_LINK.sub(version, text).replace("<head>", "<head>\n" + PAGE_GUARD, 1)
+    response = Response(text, mimetype="text/html")
+    response.headers["Cache-Control"] = "no-cache"
+    response.set_etag(hashlib.md5(text.encode()).hexdigest())
+    return response.make_conditional(request)
+
+
 # ==============================================================================
 # app
 # ==============================================================================
@@ -96,11 +141,26 @@ def create_app(ctx):
 
     @app.before_request
     def check_token():
+        request.started = time.monotonic()
         if request.method == "POST":
             sent = request.headers.get("X-Dashboard-Token", "")
             if not secrets.compare_digest(sent.encode(), TOKEN.encode()):
                 return reply({"error": "Invalid request token. Reload the page."}, 403)
         return None
+
+    @app.after_request
+    def finish(response):
+        # page files linked with ?v= (see render_page) never change at that address: keep a year.
+        # Fonts (linked from the CSS without ?v=) and the chart library: keep a week.
+        if request.path.startswith("/static/") and response.status_code == 200:
+            if "v" in request.args:
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            elif request.path.startswith(("/static/fonts/", "/static/vendor/")):
+                response.headers["Cache-Control"] = "public, max-age=604800"
+        took = time.monotonic() - getattr(request, "started", time.monotonic())
+        if took > 2.0:
+            logging.warning("Slow web request: %s %s took %.1f s", request.method, request.full_path.rstrip("?"), took)
+        return response
 
     @app.errorhandler(ValueError)
     def bad_value(exc):
@@ -109,8 +169,7 @@ def create_app(ctx):
     # ---------------------------------------------------------------- pages
     for route, page in (("/", "index.html"), ("/wall", "wall.html"),
                         ("/playback", "playback.html"), ("/settings", "settings.html")):
-        app.add_url_rule(route, "page_" + page.split(".")[0],
-                         (lambda page=page: send_from_directory(STATIC_DIR, page)))
+        app.add_url_rule(route, "page_" + page.split(".")[0], (lambda page=page: render_page(page)))
 
     @app.get("/api/session")
     def session():
@@ -157,6 +216,18 @@ def create_app(ctx):
     def ack_all():
         return reply({"changed": storage.ack_all()})
 
+    @app.post("/api/events/delete-all")
+    def delete_all_events():
+        body = request.get_json(silent=True) or {}
+        if body.get("confirmed") is not True:
+            raise ValueError("Deleting all events must be confirmed.")
+        include_kept = body.get("include_kept") is True
+        deleted, remaining = storage.delete_events(include_kept, processor.active_event_ids())
+        processor.forget_deleted_events()
+        logs.log_event({"event": "EVENTS_DELETED", "deleted": deleted, "including_kept": include_kept,
+                        "remaining": remaining})
+        return reply({"deleted": deleted, "remaining": remaining})
+
     @app.post("/api/events/<event_id>")
     def event_flags(event_id):
         body = request.get_json(silent=True) or {}
@@ -196,7 +267,8 @@ def create_app(ctx):
     @app.get("/api/events/<event_id>/export")
     def event_export(event_id):
         event, clip = event_and_clip(event_id)
-        content, filename = build_export(event, clip, settings.snapshot(), request.args.get("format", "abw"))
+        at = arg_float("at") if "at" in request.args else None
+        content, filename = build_export(event, clip, settings.snapshot(), request.args.get("format", "abw"), at)
         return Response(content.encode("ascii"), mimetype="text/plain", headers={
             "Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"})
 

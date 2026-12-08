@@ -379,6 +379,18 @@ class Processor:
             self._counts_day, self.counts = today, {}
         self.counts[kind] = self.counts.get(kind, 0) + 1
 
+    def active_event_ids(self):
+        with self.lock:
+            return [e["id"] for e in self.active.values()]
+
+    def forget_deleted_events(self):
+        """After events were deleted from storage: drop them from the live lists and
+        recount today's events (events still in progress stay)."""
+        with self.lock:
+            active = {e["id"] for e in self.active.values()}
+            self.recent = collections.deque((e for e in self.recent if e["id"] in active), maxlen=50)
+        self._load_today_counts()
+
     def _load_today_counts(self):
         midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         try:

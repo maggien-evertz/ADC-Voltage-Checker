@@ -19,7 +19,7 @@
 			{ el: "#v-ng", card: ".tile", title: "Neutral-Ground", text: "Voltage between neutral and ground (CH1). Normally only a few volts on wall power. A high value can mean a wiring or neutral problem and raises a <b>Neutral-Ground High</b> event." },
 			{ el: "#v-lg", card: ".tile", title: "Line-Ground", text: "Voltage between line and ground (CH0). Line-Neutral is calculated as Line-Ground minus Neutral-Ground." },
 			{ el: "#scope-chart", card: ".card", title: "Live waveform", text: "Three cycles of the actual waveform at full rate, starting at a rising zero crossing so it stays still. The red dashed lines are the spike limit." },
-			{ el: "#event-list", card: ".card", title: "Recent events", text: "The latest events. An event that is still happening pulses. Click <b>Play</b> to replay one in Playback, or <b>Ack</b> to mark it as seen (the wall display only lists events that haven't been acknowledged)." },
+			{ el: "#event-list", card: ".card", title: "Recent events", text: "The latest events. An event that is still happening pulses. Click <b>Play</b> to replay one in Playback, or <b>Ack</b> to mark it as seen (the wall display only lists events that haven't been acknowledged). <b>Ack all</b> marks every event as seen at once, and <b>Delete all</b> permanently removes the recorded events." },
 			{ el: "#rms-chart", card: ".card", title: "RMS voltage trend", text: "The last 10 minutes of Line-Neutral RMS (min/max per 50 ms) with the sag and swell limits drawn in." },
 			{ el: "#freq-chart", card: ".card", title: "Frequency trend", text: "The last 10 minutes of frequency." },
 			{ el: "#counts", card: ".card", title: "Today's events", text: "How many events of each type happened since midnight (Pi time)." },
@@ -33,16 +33,16 @@
 			{ el: ".readouts", title: "Readouts", text: "The values at the playhead: RMS of the cycle, % of nominal, frequency and the instantaneous voltage.", optional: true },
 			{ el: "#pb-scope", title: "Waveform", text: "Three cycles around the playhead (white dashed line).", optional: true },
 			{ el: "#pb-rms", title: "RMS and frequency", text: "RMS and frequency over the whole clip. The coloured dashed lines mark where the event starts and ends. Click to jump there.", optional: true },
-			{ el: "#pb-actions", title: "Export", text: "<b>Export CSV</b> and <b>Export ABW</b> download the event's worst cycle as one 1024-point waveform file for the Asterion's Virtual Panels.", optional: true },
-			{ el: "#ev-rows", card: ".card", title: "Events", text: "Every event of the chosen day. Filter by type, tick <b>Keep</b> to protect an event from the 30-day cleanup, click <b>Play</b> to load it, or export it for the Asterion." },
+			{ el: "#pb-actions", title: "Export", text: "<b>Export CSV</b> and <b>Export ABW</b> download one cycle as a 1024-point waveform file for the Asterion's Virtual Panels. The picker chooses which: the event's <b>Worst cycle</b>, or the <b>Cycle at playhead</b> (move it with the scrub bar or ◀| |▶).", optional: true },
+			{ el: "#ev-rows", card: ".card", title: "Events", text: "Every event of the chosen day. Filter by type, tick <b>Keep</b> to protect an event from the 30-day cleanup, click <b>Play</b> to load it, or export it for the Asterion. <b>Delete all events...</b> permanently removes every event (Keep events only if you tick the box)." },
 		],
 		settings: [
 			{ el: "#cal-btn", card: ".card", title: "Calibration", text: "Feed a known, steady voltage (e.g. the Asterion at 120.0 V), type the true Line-Neutral value and click <b>Calibrate</b>. Both channel ratios are scaled together." },
 			{ el: "[data-setting=nominal_v]", card: ".card", title: "Nominal & event limits", text: "The nominal voltage and frequency are the baseline that every percentage is measured against. The limits below decide what counts as a sag, swell, interruption, spike or Neutral-Ground High." },
 			{ el: "#nominal-btn", title: "Use current reading as nominal", text: "Averages the last 2 seconds of Line-Neutral RMS and puts it in the nominal voltage box. Only do this while the supply is steady and normal." },
-			{ el: "[data-setting=retention_days]", card: ".card", title: "Recording & storage", text: "How long recordings are kept (events marked <b>Keep</b> are never deleted), the free-space guard, the Asterion voltage range used to scale exports and the name shown in the header." },
+			{ el: "[data-setting=retention_days]", card: ".card", title: "Recording & storage", text: "How long recordings are kept (events marked <b>Keep</b> are never deleted), the free-space guard, the Asterion voltage range used to scale exports and the name shown in the header. <b>Delete all events...</b> clears the event list; the continuous recording stays." },
 			{ el: "#system-stats", card: ".card", title: "System", text: "The sample reader, measured sample rate, samples read, missed samples and running time. A climbing missed count means the Pi is too busy to read every sample." },
-			{ el: "#save-btn", title: "Save settings", text: "Changes to the boxes above only take effect after you click <b>Save settings</b>." },
+			{ el: "#autosave-hint", title: "Automatic save", text: "There's no Save button: each setting saves as soon as you leave its box or press Enter, and a message pops up at the top to confirm it. If a value isn't allowed, the message says why and the box goes back to the saved value." },
 			{ el: "#pi-time", card: ".card", title: "Pi date & time", text: "The Pi's clock stamps every event and recording. Sync it over the internet (NTP) or set it by hand if the network blocks NTP." },
 			{ el: "#log-box", card: ".card", title: "Log", text: "Events and errors as text. Export the full log as .txt or .csv, or clear it." },
 		],
@@ -60,10 +60,10 @@
 			<p>The <b>Timeline</b> shows one day; click it to play that moment from the continuous recording (about 600 samples/s).
 			Click <b>Play</b> on an event to load its full-rate clip (about 8000 samples/s, from 2 s before to 2 s after the event).</p>
 			<p>In the <b>Player</b>, use Play/Pause, the one-cycle step buttons (or ← / →), the speed list and the scrub bar. Click the RMS or frequency chart to jump.</p>
-			<p>Tick <b>Keep</b> to protect an event from the automatic cleanup. <b>Export CSV</b> / <b>Export ABW</b> save the event's worst cycle as a waveform file for the Asterion.</p>`,
+			<p>Tick <b>Keep</b> to protect an event from the automatic cleanup. <b>Export CSV</b> / <b>Export ABW</b> save the event's worst cycle as a waveform file for the Asterion; in the player you can choose <b>Cycle at playhead</b> to export any other cycle.</p>`,
 		settings: `
 			<p><b>Calibration</b> sets the divider ratios so the readings match a known voltage. <b>Nominal &amp; Event Limits</b> set the baseline and the event thresholds.
-			<b>Recording &amp; Storage</b> sets how long data is kept and the Asterion export range. Click <b>Save settings</b> to apply changes.</p>
+			<b>Recording &amp; Storage</b> sets how long data is kept and the Asterion export range. Changes save automatically when you leave a box or press Enter; a message at the top confirms each save.</p>
 			<p><b>Pi Date &amp; Time</b> keeps the timestamps correct and the <b>Log</b> lists events and errors.</p>`,
 	};
 
@@ -121,11 +121,14 @@
 			<li>The waveform is recorded <b>all the time at about 600 samples/s</b>, so any moment can be replayed from the Playback timeline.</li>
 			<li>Each event is also saved at the <b>full rate</b>, from 2 s before it starts to 2 s after it ends (up to 60 s).</li>
 			<li>Recordings older than <b>30 days</b> are deleted automatically, except events marked <b>Keep</b>.</li>
+			<li><b>Delete all events...</b> (Dashboard, Playback, Settings) removes every event and its full-rate clip at once after you confirm. Events marked Keep stay unless you tick the box, and the continuous recording isn't touched.</li>
 		</ul>
 		<h3>Asterion export</h3>
 		<ul>
 			<li><b>Export CSV</b> / <b>Export ABW</b> on an event save its worst cycle as one 1024-point waveform file, named by date, time and event type,
 				in the same format as Virtual Panels' Arbitrary Waveform files.</li>
+			<li>In the player, switch the picker beside the export buttons to <b>Cycle at playhead</b> to export the cycle under the playhead instead
+				(move it with the scrub bar or the ◀| |▶ one-cycle steps).</li>
 			<li>Values are scaled to the Asterion voltage range set in Settings (1.0 = range × √2 peak).</li>
 		</ul>`;
 

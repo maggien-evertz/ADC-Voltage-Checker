@@ -211,6 +211,25 @@ class Storage:
         page_size = conn.execute("PRAGMA page_size").fetchone()[0]
         return shutil.disk_usage(DATA_DIR).free + free_pages * page_size
 
+    # ---------------------------------------------------------------- delete (web thread)
+    def delete_events(self, include_kept=False, skip_ids=()):
+        """Delete events and their full-rate clips. Events marked Keep stay unless
+        include_kept; skip_ids (events still in progress) always stay.
+        The continuous recording is not touched. Returns (deleted, remaining)."""
+        sql = "DELETE FROM events WHERE 1=1"
+        args = list(skip_ids)
+        if args:
+            sql += f" AND id NOT IN ({','.join('?' * len(args))})"
+        if not include_kept:
+            sql += " AND keep=0"
+        with self._session() as conn:
+            deleted = conn.execute(sql, args).rowcount
+            conn.execute("DELETE FROM clips WHERE id NOT IN "
+                         "(SELECT clip_id FROM events WHERE clip_id IS NOT NULL)")
+            remaining = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        self._stats_cache = (0.0, None)             # Settings page shows the new counts at once
+        return deleted, remaining
+
     # ---------------------------------------------------------------- reads (web thread)
     def count_events_since(self, t):
         with self._session() as conn:
@@ -307,13 +326,19 @@ class Storage:
         return [tuple(r) for r in rows]
 
     def stats(self):
-        with self._session() as conn:
-            chunks, oldest = conn.execute("SELECT COUNT(*), MIN(t0) FROM chunks").fetchone()
-            events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-            kept = conn.execute("SELECT COUNT(*) FROM events WHERE keep=1").fetchone()[0]
-            clips = conn.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
-        size = sum(p.stat().st_size for p in DATA_DIR.glob("pqmon.db*") if p.exists())
+        # Counting a month of recording (~2.6 million chunks) takes a while on the SD card,
+        # and the Settings page asks every 2 s, so the database part is reused for 15 s.
+        cached_at, counts = getattr(self, "_stats_cache", (0.0, None))
+        if counts is None or time.monotonic() - cached_at > 15.0:
+            with self._session() as conn:
+                chunks, oldest = conn.execute("SELECT COUNT(*), MIN(t0) FROM chunks").fetchone()
+                events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+                kept = conn.execute("SELECT COUNT(*) FROM events WHERE keep=1").fetchone()[0]
+                clips = conn.execute("SELECT COUNT(*) FROM clips").fetchone()[0]
+            size = sum(p.stat().st_size for p in DATA_DIR.glob("pqmon.db*") if p.exists())
+            counts = {"db_bytes": size, "recorded_hours": chunks / 3600.0, "oldest": oldest,
+                      "events": events, "kept": kept, "clips": clips}
+            self._stats_cache = (time.monotonic(), counts)
         disk = shutil.disk_usage(DATA_DIR)
-        return {"db_bytes": size, "recorded_hours": chunks / 3600.0, "oldest": oldest, "events": events,
-                "kept": kept, "clips": clips, "disk_free": disk.free, "disk_total": disk.total,
+        return {**counts, "disk_free": disk.free, "disk_total": disk.total,
                 "queue": self.queue.qsize(), "dropped": self.dropped, "error": self.error}

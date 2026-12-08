@@ -81,6 +81,13 @@ largest spike, highest N-G) in Virtual Panels' format, the same as `test.abw` /
 full-scale peak of the range set under Settings -> "Asterion voltage range",
 default 200 V = 282.8 V).
 
+To export a different part of the event, open it in the player, set the picker
+next to the export buttons to **Cycle at playhead**, move the playhead (scrub bar,
+RMS chart or the ◀| |▶ one-cycle steps) and export. The file then holds the cycle
+under the playhead and is named after that cycle's time, to the millisecond
+(e.g. `2026-12-04_14-32-05-250_Swell.abw`). The buttons in the Events table
+always export the worst cycle.
+
 ## Code map
 
 | File | Contents |

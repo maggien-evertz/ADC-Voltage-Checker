@@ -16,6 +16,9 @@
 		</nav>
 		<div class="pills" id="pills"></div>
 		<div class="clock" id="clock">--:--:--</div>
+		<div class="actions">
+			<a class="btn" href="/wall" target="_blank" rel="noopener" title="Opens in a new tab; use its Fullscreen button on the wall monitor">Open Wall Display ↗</a>
+		</div>
 	</header>
 
 	<main class="page">
@@ -63,10 +66,12 @@
 				<div class="form-grid">
 					<label class="field">Keep recordings (days) <input type="number" step="1" data-setting="retention_days"><small>"Keep"-marked events are never deleted</small></label>
 					<label class="field">Minimum free space (GB) <input type="number" step="0.5" data-setting="min_free_gb"><small>oldest recording deleted below this</small></label>
-					<label class="field">Asterion voltage range (V) <input type="number" step="1" data-setting="asterion_range_v"><small>for "Export for Asterion" (.abw scaling)</small></label>
+					<label class="field">Asterion voltage range (V) <input type="number" step="1" data-setting="asterion_range_v"><small>scaling for Export CSV / ABW</small></label>
 					<label class="field">Display name <input type="text" data-setting="site_name" maxlength="80"></label>
 				</div>
 				<div id="storage-stats"></div>
+				<div class="btns"><button class="btn sm danger" id="delete-events">Delete all events...</button>
+					<span class="hint">removes events and their clips; the continuous recording stays</span></div>
 			</div>
 
 			<!-- system -->
@@ -76,11 +81,7 @@
 			</div>
 		</section>
 
-		<div class="btns">
-			<span class="msg" id="save-msg"></span>
-			<span class="spacer"></span>
-			<button class="btn primary" id="save-btn">Save settings</button>
-		</div>
+		<p class="hint" id="autosave-hint">Settings save automatically when you leave a box or press Enter. A message at the top confirms each save.</p>
 
 		<section class="row">
 			<!-- Pi clock -->

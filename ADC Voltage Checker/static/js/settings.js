@@ -5,7 +5,7 @@
 	const PQ = window.PQ;
 	const $ = (id) => document.getElementById(id);
 	const inputs = () => [...document.querySelectorAll("[data-setting]")];
-	let dirty = false;
+	let saved = {};                     // last values the Pi confirmed
 
 	function message(id, text, ok = true) {
 		$(id).className = "msg " + (ok ? "ok" : "err");
@@ -13,31 +13,46 @@
 	}
 
 	function fill(settings) {
+		saved = settings;
 		for (const input of inputs()) {
+			if (input === document.activeElement && input.dataset.editing) continue;   // don't overwrite what's being typed
 			const value = settings[input.dataset.setting];
 			input.value = typeof value === "number" ? +value.toFixed(4) : value ?? "";
 		}
 		$("site-name").textContent = settings.site_name;
-		dirty = false;
 	}
-	document.addEventListener("input", (e) => { if (e.target.dataset?.setting) dirty = true; });
 
 	async function loadSettings() {
 		fill((await PQ.api("/api/settings")).settings);
 	}
 
-	// ---------------------------------------------------------------- save / calibrate
-	$("save-btn").onclick = async () => {
-		const body = {};
-		for (const input of inputs()) body[input.dataset.setting] = input.type === "number" ? Number(input.value) : input.value;
+	// ---------------------------------------------------------------- automatic save
+	// Each box saves on its own when you leave it or press Enter ("change"), not on
+	// every keystroke, so half-typed numbers (e.g. "1" on the way to "120") are never applied.
+	const labelOf = (input) => input.closest("label")?.firstChild?.textContent.trim() || input.dataset.setting;
+
+	document.addEventListener("input", (e) => { if (e.target.dataset?.setting) e.target.dataset.editing = "1"; });
+	document.addEventListener("change", async (e) => {
+		const input = e.target;
+		const name = input.dataset?.setting;
+		if (!name) return;
+		delete input.dataset.editing;
+		const value = input.type === "number" ? (input.value.trim() === "" ? NaN : Number(input.value)) : input.value;
+		if (value === saved[name]) return;
 		try {
-			const result = await PQ.api("/api/settings", { method: "POST", body });
+			const result = await PQ.api("/api/settings", { method: "POST", body: { [name]: Number.isNaN(value) ? "" : value } });
 			fill(result.settings);
-			message("save-msg", result.message);
+			const shown = typeof result.settings[name] === "number" ? +result.settings[name].toFixed(4) : result.settings[name];
+			PQ.toast(`Settings saved automatically · ${labelOf(input)}: ${shown}`);
 		} catch (err) {
-			message("save-msg", err.message, false);
+			const old = saved[name];
+			input.value = typeof old === "number" ? +old.toFixed(4) : old ?? "";
+			PQ.toast(`Not saved · ${labelOf(input)}: ${err.message} (kept ${input.value})`, false);
 		}
-	};
+	});
+	document.addEventListener("keydown", (e) => {
+		if (e.key === "Enter" && e.target.dataset?.setting) e.target.blur();   // Enter = done with this box
+	});
 
 	$("cal-btn").onclick = async () => {
 		const actual = Number($("cal-actual").value);
@@ -47,6 +62,7 @@
 			const result = await PQ.api("/api/calibrate", { method: "POST", body: { actual_v: actual } });
 			fill(result.settings);
 			message("cal-msg", result.message);
+			PQ.toast("Settings saved automatically · new channel ratios");
 		} catch (err) {
 			message("cal-msg", err.message, false);
 		}
@@ -57,6 +73,7 @@
 			const result = await PQ.api("/api/nominal-from-current", { method: "POST", body: {} });
 			fill(result.settings);
 			message("nominal-msg", result.message);
+			PQ.toast(`Settings saved automatically · Nominal voltage (V): ${+result.settings.nominal_v.toFixed(4)}`);
 		} catch (err) {
 			message("nominal-msg", err.message, false);
 		}
@@ -144,6 +161,9 @@
 		if (atBottom) box.scrollTop = box.scrollHeight;
 	}
 	$("log-export").onclick = () => PQ.download(`/api/logs/export?format=${$("log-format").value}`);
+	$("delete-events").onclick = () => PQ.deleteAllEvents();
+	document.addEventListener("pq:events-deleted", () => { refreshSystem().catch(console.warn); refreshLog().catch(console.warn); });
+
 	$("log-clear").onclick = async () => {
 		if (!confirm("Permanently clear ALL log files on the Pi? Recorded events and waveforms are not affected. Export first if needed.")) return;
 		try {
@@ -155,9 +175,7 @@
 		}
 	};
 
-	window.addEventListener("beforeunload", (e) => { if (dirty) e.preventDefault(); });
-
-	loadSettings().catch((err) => message("save-msg", "Could not load settings: " + err.message, false));
+	loadSettings().catch((err) => PQ.toast("Could not load settings: " + err.message, false));
 	PQ.poll(refreshSystem, 2000);
 	PQ.poll(refreshClock, 2000);
 	PQ.poll(refreshLog, 5000);

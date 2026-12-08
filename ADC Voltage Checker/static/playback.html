@@ -27,6 +27,9 @@
 		</nav>
 		<div class="pills"></div>
 		<div class="clock" id="clock">--:--:--</div>
+		<div class="actions">
+			<a class="btn" href="/wall" target="_blank" rel="noopener" title="Opens in a new tab; use its Fullscreen button on the wall monitor">Open Wall Display ↗</a>
+		</div>
 	</header>
 
 	<main class="page">
@@ -102,6 +105,7 @@
 						<option value="NG_HIGH">Neutral-Ground High</option>
 					</select>
 					<label class="check"><input type="checkbox" id="ev-kept"> Kept only</label>
+					<button class="btn sm danger" id="ev-delete-all" title="Permanently delete all recorded events">Delete all events...</button>
 				</span></h2>
 			<div class="table-wrap">
 				<table>

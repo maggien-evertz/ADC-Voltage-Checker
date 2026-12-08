@@ -123,9 +123,16 @@
 			try { await PQ.api(`/api/events/${encodeURIComponent(id)}`, { method: "POST", body: { ack: true } }); } catch (err) { alert(err.message); }
 			renderEvents();
 		});
+		$("delete-all")?.addEventListener("click", () => PQ.deleteAllEvents());
+		document.addEventListener("pq:events-deleted", () => { renderEvents().catch(console.warn); });
 		const ackAll = $("ack-all");
 		if (ackAll) ackAll.addEventListener("click", async () => {
-			try { await PQ.api("/api/events/ack-all", { method: "POST", body: {} }); } catch (err) { alert(err.message); }
+			try {
+				const { changed } = await PQ.api("/api/events/ack-all", { method: "POST", body: {} });
+				PQ.toast(changed ? `${changed} event${changed === 1 ? "" : "s"} acknowledged` : "No events waiting to be acknowledged");
+			} catch (err) {
+				PQ.toast(err.message, false);
+			}
 			renderEvents();
 		});
 
@@ -135,6 +142,7 @@
 			try {
 				live = await PQ.api("/api/live", { timeout: 4000 });
 			} catch (err) {
+				if (err.wake) return;                  // tab just came back; PQ.poll retries at once
 				const pills = $("pills");
 				if (pills) pills.innerHTML = '<span class="pill bad"><span class="dot"></span>Pi unreachable</span>';
 				$("status-tile")?.classList.add("stale");

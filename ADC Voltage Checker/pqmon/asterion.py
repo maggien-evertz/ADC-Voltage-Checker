@@ -14,6 +14,7 @@ with the same layout (see test.abw / test2.csv):
 The export is the event's worst Line-Neutral cycle (deepest for a sag or
 interruption, highest for a swell, largest peak for a spike, highest N-G for
 Neutral-Ground High), cut at rising zero crossings and resampled to 1024 points.
+The player can instead export the cycle under its playhead.
 """
 
 import time
@@ -61,8 +62,9 @@ def split_cycles(ln, rate, nominal_v, nominal_hz):
         pos = nxt
 
 
-def worst_cycle(event, clip, cfg):
-    """(start, end) sample positions of the cycle that best shows the event."""
+def worst_cycle(event, clip, cfg, at=None):
+    """(L-N samples, (start, end) sample positions) of the cycle that best shows the
+    event, or, when `at` (epoch seconds) is given, of the cycle containing that moment."""
     rate = clip["rate"]
     lg = clip["lg"].astype(np.float64)
     ng = clip["ng"].astype(np.float64)
@@ -71,6 +73,15 @@ def worst_cycle(event, clip, cfg):
     if len(bounds) < 2:
         raise ValueError("The clip is too short to contain a full cycle.")
     cycles = list(zip(bounds[:-1], bounds[1:]))
+
+    if at is not None:
+        pos = (at - clip["t0"]) * rate
+        if not -rate / cfg["nominal_hz"] <= pos <= len(ln):
+            raise ValueError("That moment is outside this event's waveform clip.")
+        for i, (a, b) in enumerate(cycles):
+            if a <= pos < b:
+                return ln, cycles[i]
+        return ln, cycles[0] if pos < cycles[0][0] else cycles[-1]
 
     # cycles whose middle falls inside the event (or the one nearest its start)
     start = (event["t_start"] - clip["t0"]) * rate
@@ -97,13 +108,18 @@ def worst_cycle(event, clip, cfg):
     return ln, cycles[best]
 
 
-def build_export(event, clip, cfg, extension="abw"):
-    """Return (file text, file name) for one event as a single .abw or .csv waveform."""
+def build_export(event, clip, cfg, extension="abw", at=None):
+    """Return (file text, file name) for one event as a single .abw or .csv waveform:
+    its worst cycle, or the cycle at `at` (epoch seconds) when given."""
     if extension not in ("abw", "csv"):
         raise ValueError("Export format must be abw or csv.")
-    ln, (a, b) = worst_cycle(event, clip, cfg)
+    ln, (a, b) = worst_cycle(event, clip, cfg, at)
     cycle = np.interp(np.linspace(a, b, POINTS_PER_CYCLE, endpoint=False), np.arange(len(ln)), ln)
-    stamp = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(event["t_start"]))
+    if at is None:
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(event["t_start"]))
+    else:   # name it after the chosen cycle, to the millisecond, so several picks don't collide
+        t = clip["t0"] + a / clip["rate"]
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(t)) + f"-{int(t * 1000) % 1000:03d}"
     filename = f"{stamp}_{KIND_NAMES.get(event['kind'], event['kind'])}.{extension}"
     full_scale = cfg.get("asterion_range_v", 200.0) * SQRT2
     return waveform_text(filename, cycle, full_scale), filename

@@ -87,6 +87,23 @@
 	}
 	$("ev-kind").onchange = renderEvents;
 	$("ev-kept").onchange = renderEvents;
+	$("ev-delete-all").onclick = () => PQ.deleteAllEvents();
+	document.addEventListener("pq:events-deleted", async () => {
+		await loadDay($("day").value);
+		// the event in the player may be gone: close it (a timeline moment stays open)
+		if (player?.mode === "event" && !dayEvents.some((x) => x.id === player.event.id)) {
+			setPlaying(false);
+			player = null;
+			$("pb-title").textContent = "Player";
+			$("pb-subtitle").textContent = "Choose an event below or click the timeline";
+			$("pb-actions").innerHTML = "";
+			$("pb-body").hidden = true;
+			$("pb-empty").hidden = false;
+			history.replaceState(null, "", "/playback");
+			renderEvents();
+			dayChart.redraw(false);
+		}
+	});
 	$("ev-rows").addEventListener("click", async (e) => {
 		const row = e.target.closest("tr[data-id]");
 		if (!row) return;
@@ -191,9 +208,19 @@
 				start: d.t0, end: d.t0 + seg.ln.length / d.rate,
 			}, `${PQ.KIND_LABEL[e.kind] || e.kind} · ${PQ.fmtDateTime(e.t_start, true)}`,
 			`${PQ.worst(e)} · ${PQ.fmtDuration(e.duration_s)} · full rate ${Math.round(d.rate)} samples/s${d.truncated ? " · clip truncated at 60 s" : ""}`,
-			`<button class="btn sm primary" onclick="PQ.download('/api/events/${enc}/export?format=csv')">Export CSV</button>
-			 <button class="btn sm primary" onclick="PQ.download('/api/events/${enc}/export?format=abw')">Export ABW</button>`,
+			`<select id="pb-section" title="Which cycle Export CSV / ABW saves">
+				<option value="worst">Worst cycle</option>
+				<option value="playhead">Cycle at playhead</option>
+			 </select>
+			 <button class="btn sm primary" data-pb-export="csv">Export CSV</button>
+			 <button class="btn sm primary" data-pb-export="abw">Export ABW</button>`,
 			e.t_start - 0.25);
+			for (const btn of document.querySelectorAll("[data-pb-export]")) {
+				btn.onclick = () => {
+					const at = $("pb-section").value === "playhead" ? `&at=${playhead.toFixed(4)}` : "";
+					PQ.download(`/api/events/${enc}/export?format=${btn.dataset.pbExport}${at}`);
+				};
+			}
 			history.replaceState(null, "", `/playback?event=${enc}`);
 		} catch (err) {
 			$("pb-msg").className = "msg err";
