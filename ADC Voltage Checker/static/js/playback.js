@@ -1,18 +1,28 @@
-/* Playback page: day timeline, event list and the waveform player. */
+/* Playback page: day timeline, event list and the waveform player.
+   The player plays one of two things:
+     - an event: its full-rate clip (/api/events/<id>/clip), 2 s before to 2 s after;
+     - a "range": 2 minutes of the continuous recording (/api/range), opened by
+       clicking the timeline. Reaching the end of a range loads the next 2 minutes.
+   The whole loaded waveform is kept in the browser, so playing, scrubbing and
+   stepping need no further requests to the Pi.
+   This page does not poll; it loads data only when you pick a day, event or moment. */
 "use strict";
 
 (function () {
 	const PQ = window.PQ;
 	const $ = (id) => document.getElementById(id);
 	const RANGE_SECONDS = 120;          // continuous recording is loaded 2 minutes at a time
-	let cfg = { nominal_v: 120, nominal_hz: 60, sag_pct: 90, swell_pct: 110, interruption_pct: 10, spike_pct: 120 };
-	let dayEvents = [];
-	let dayStart = 0;
-	let player = null;                  // loaded data, see load()
-	let playhead = 0;
+	// Defaults until init() gets the real settings from /api/live.
+	let cfg = { nominal_v: 120, nominal_hz: 60, sag_pct: 90, swell_pct: 110, spike_pct: 120 };
+	let dayEvents = [];                 // events of the day shown on the timeline / in the table
+	let player = null;                  // loaded data, see show() (null = nothing loaded)
+	let playhead = 0;                   // current position, epoch seconds
 	let playing = false;
 
 	// ============================================================== day timeline
+	// One day of L-N RMS (min/max per minute) from /api/day, with a coloured line at
+	// each event and a white dashed line at the playhead. Clicking loads 2 minutes of
+	// the continuous recording, starting 10 s before the click, with the playhead at the click.
 	const dayChart = PQ.chart($("day-chart"), {
 		time: true, yLabel: "V RMS",
 		series: [{ label: "Max", color: PQ.color("--series-ln"), width: 1 }, { label: "Min", color: PQ.color("--series-ln"), width: 1 }],
@@ -23,7 +33,7 @@
 			{ y: cfg.nominal_v * cfg.sag_pct / 100, color: PQ.color("--sag") },
 		],
 		vlines: () => [
-			...dayEvents.map((e) => ({ x: PQ.toChartTime(e.t_start), color: PQ.color("--" + kindVar(e.kind)), width: 2 })),
+			...dayEvents.map((e) => ({ x: PQ.toChartTime(e.t_start), color: kindColor(e.kind), width: 2 })),
 			...(player ? [{ x: PQ.toChartTime(playhead), color: "#fff", width: 1, dash: [3, 3] }] : []),
 		],
 		onClick: (x) => {
@@ -32,19 +42,20 @@
 		},
 	});
 
-	function kindVar(kind) {
-		return { SAG: "sag", SWELL: "swell", INTERRUPTION: "interruption", SPIKE: "spike", NG_HIGH: "ng" }[kind] || "muted";
-	}
+	/** Event type -> its colour from app.css. */
+	function kindColor(kind) { return PQ.color(PQ.KIND_COLOR[kind] || "--muted"); }
 
+	/** Load one day ("YYYY-MM-DD", Pi local date) into the timeline and the event table.
+	    /api/day returns per-minute buckets [t, rms_min, rms_max, freq_avg, ng_max] and the
+	    day's events. The x axis is pinned to midnight-to-midnight so a partly recorded
+	    day still shows the whole day. */
 	async function loadDay(date) {
 		$("day").value = date;
 		$("day-msg").textContent = "Loading...";
 		try {
 			const data = await PQ.api(`/api/day?date=${date}`, { timeout: 30000 });
-			dayStart = data.t0;
 			dayEvents = data.events;
 			const b = data.buckets;
-			dayChart.setScale("x", { min: PQ.toChartTime(data.t0), max: PQ.toChartTime(data.t1) });
 			dayChart.setData([b.map((r) => PQ.toChartTime(r[0])), b.map((r) => r[2]), b.map((r) => r[1])], false);
 			dayChart.setScale("x", { min: PQ.toChartTime(data.t0), max: PQ.toChartTime(data.t1) });
 			$("day-msg").textContent = b.length ? `${(b.length / 60).toFixed(1)} h recorded this day · ${dayEvents.length} events`
@@ -55,6 +66,7 @@
 		}
 	}
 
+	/** Previous / next day. Uses noon UTC so adding a day never lands on the wrong date. */
 	function shiftDay(days) {
 		const d = new Date($("day").value + "T12:00:00Z");
 		d.setUTCDate(d.getUTCDate() + days);
@@ -66,6 +78,8 @@
 	$("day").onchange = () => $("day").value && loadDay($("day").value);
 
 	// ============================================================== event table
+	/** Fill the Events table from dayEvents (no request), applying the type and "Kept only"
+	    filters. The row playing in the player is highlighted (class "sel"). */
 	function renderEvents() {
 		const kind = $("ev-kind").value;
 		const keptOnly = $("ev-kept").checked;
@@ -104,6 +118,10 @@
 			dayChart.redraw(false);
 		}
 	});
+	// Row buttons, one listener for the whole table (rows are rebuilt often):
+	//   Play       -> loadEvent()
+	//   Export     -> download /api/events/<id>/export (always the worst cycle here)
+	//   Keep box   -> POST /api/events/<id> { keep }; on error the tick is put back
 	$("ev-rows").addEventListener("click", async (e) => {
 		const row = e.target.closest("tr[data-id]");
 		if (!row) return;
@@ -125,33 +143,30 @@
 	});
 
 	// ============================================================== player charts
+	// Waveform around the playhead. x = ms from the playhead (0 = the white dashed line).
+	// The y range grows if the waveform goes beyond ±130% of the nominal peak.
 	const scope = PQ.chart($("pb-scope"), {
 		xLabel: "ms from playhead", yLabel: "Volts",
-		series: [
-			{ label: "L-N", color: PQ.color("--series-ln"), width: 2 },
-			{ label: "L-G", color: PQ.color("--series-lg"), width: 1, dash: [5, 4] },
-			{ label: "N-G", color: PQ.color("--series-ng"), width: 1 },
-		],
+		series: PQ.waveSeries(),
 		yRange: (u, min, max) => {
 			const r = Math.max(cfg.nominal_v * Math.SQRT2 * 1.3, Math.abs(min ?? 0) * 1.05, Math.abs(max ?? 0) * 1.05);
 			return [-r, r];
 		},
 		vlines: () => [{ x: 0, color: "#fff", width: 1, dash: [3, 3] }],
-		hlines: () => {
-			const limit = (cfg.spike_pct / 100) * cfg.nominal_v * Math.SQRT2;
-			return [{ y: limit, color: PQ.color("--spike"), label: "Spike" }, { y: -limit, color: PQ.color("--spike") }];
-		},
+		hlines: () => PQ.spikeLines(cfg),
 	});
+	// Vertical lines on the RMS and frequency charts: the playhead (solid white) and,
+	// for an event, its start and end (dashed, in the event's colour).
 	const markers = () => {
 		const lines = [{ x: PQ.toChartTime(playhead), color: "#fff", width: 1.5 }];
 		if (player?.event) {
 			const e = player.event;
-			lines.push({ x: PQ.toChartTime(e.t_start), color: PQ.color("--" + kindVar(e.kind)), dash: [4, 3] });
-			if (e.t_end) lines.push({ x: PQ.toChartTime(e.t_end), color: PQ.color("--" + kindVar(e.kind)), dash: [4, 3] });
+			lines.push({ x: PQ.toChartTime(e.t_start), color: kindColor(e.kind), dash: [4, 3] });
+			if (e.t_end) lines.push({ x: PQ.toChartTime(e.t_end), color: kindColor(e.kind), dash: [4, 3] });
 		}
 		return lines;
 	};
-	const seekFromChart = (x) => { seek(PQ.fromChartTime(x)); };
+	const seekFromChart = (x) => { seek(PQ.fromChartTime(x)); };   // click on RMS/frequency chart = jump there
 	const rmsChart = PQ.chart($("pb-rms"), {
 		time: true,
 		series: [{ label: "Max", color: PQ.color("--series-ln"), width: 1.5 }, { label: "Min", color: PQ.color("--series-ln"), width: 1 }],
@@ -168,12 +183,19 @@
 	const freqChart = PQ.chart($("pb-freq"), {
 		time: true,
 		series: [{ label: "Hz", color: PQ.color("--series-freq"), width: 1.5 }],
-		yRange: (u, min, max) => [Math.min(min ?? cfg.nominal_hz, cfg.nominal_hz - 0.1), Math.max(max ?? cfg.nominal_hz, cfg.nominal_hz + 0.1)],
+		yRange: (u, min, max) => PQ.freqRange(cfg, min, max),
 		vlines: markers, onClick: seekFromChart,
 	});
 
 	// ============================================================== loading
-	/** Common shape: { mode, event?, segments:[{t0, rate, ln, lg, ng}], rms:{t,max,min}, freq:{t,v}, start, end } */
+	// loadEvent() and loadRange() fetch their data, convert it to one common shape and
+	// hand it to show(), so the player code below doesn't care which kind it is.
+	// Times (t0, t, start, end) are epoch seconds. A segment is an unbroken run of
+	// samples starting at t0; a range can have several if the recording had gaps.
+
+	/** Put loaded data into the player: set the title, subtitle and action buttons,
+	    draw the RMS/frequency charts over start..end and move the playhead to startAt.
+	    Common shape: { mode, event?, segments:[{t0, rate, ln, lg, ng}], rms:{t,max,min}, freq:{t,v}, start, end } */
 	function show(data, title, subtitle, actions, startAt) {
 		player = data;
 		$("pb-title").textContent = title;
@@ -186,23 +208,30 @@
 		rmsChart.setData([xt, data.rms.max, data.rms.min]);
 		freqChart.setData([data.freq.t.map(PQ.toChartTime), data.freq.v]);
 		for (const u of [rmsChart, freqChart]) u.setScale("x", { min: PQ.toChartTime(data.start), max: PQ.toChartTime(data.end) });
-		seek(startAt ?? data.start);
+		seek(startAt ?? data.start);              // seek() -> render() also redraws the day timeline
 		renderEvents();
-		dayChart.redraw(false);
 	}
 
+	/** Load an event's full-rate clip from /api/events/<id>/clip and play from 0.25 s
+	    before it starts. Switches the timeline to the event's day if needed.
+	    The clip has one RMS value per half cycle, so max and min are the same list.
+	    Also adds the Worst cycle / Cycle at playhead picker and the export buttons;
+	    "Cycle at playhead" adds &at=<playhead> so the server exports that cycle.
+	    The URL becomes /playback?event=<id> so the page can be reloaded or shared. */
 	async function loadEvent(id) {
 		setPlaying(false);
 		$("pb-msg").className = "msg";
 		$("pb-msg").textContent = "Loading event waveform...";
 		try {
 			const d = await PQ.api(`/api/events/${encodeURIComponent(id)}/clip`, { timeout: 30000 });
+			// Float32Array: compact typed arrays, and subarray() in render() can slice them without copying
 			const seg = { t0: d.t0, rate: d.rate, ln: Float32Array.from(d.ln), lg: Float32Array.from(d.lg), ng: Float32Array.from(d.ng) };
 			const e = d.event;
 			if (PQ.fmtDate(e.t_start) !== $("day").value) await loadDay(PQ.fmtDate(e.t_start));
 			const enc = encodeURIComponent(e.id);
 			show({
 				mode: "event", event: e, segments: [seg],
+				// the clip's rms/freq times are seconds from the clip start: make them epoch seconds
 				rms: { t: d.rms.t.map((t) => d.t0 + t), max: d.rms.v, min: d.rms.v },
 				freq: { t: d.freq.t.map((t) => d.t0 + t), v: d.freq.v },
 				start: d.t0, end: d.t0 + seg.ln.length / d.rate,
@@ -228,6 +257,13 @@
 		}
 	}
 
+	/** Load t0..t1 (epoch s, at most 300 s per the server) of the continuous recording
+	    from /api/range and put the playhead at startAt. The RMS/frequency charts use the
+	    recording's 50 ms summary rows [t, rms_min, rms_max, freq, n-g].
+	    Adds ◀ / ▶ buttons for the previous / next 2 minutes and an Export CSV button
+	    (/api/range.csv). The URL becomes /playback?t=<playhead time>.
+	    keepPlaying: used by the auto-advance in frame(): keep the play state across
+	    the load and start playing again once the next 2 minutes are in. */
 	async function loadRange(t0, t1, startAt, keepPlaying = false) {
 		if (!keepPlaying) setPlaying(false);
 		$("pb-msg").className = "msg";
@@ -259,10 +295,17 @@
 	}
 
 	// ============================================================== playhead
+	// The playhead is a time in epoch seconds (variable "playhead"). Everything on
+	// screen is drawn from it by render(): the scope window, the readouts, the scrub
+	// bar and the marker lines. seek() moves it; the animation loop (frame) advances it.
+
+	/** The segment that contains time t, or null if t falls in a gap in the recording. */
 	function segmentAt(t) {
 		return player?.segments.find((s) => t >= s.t0 && t < s.t0 + s.ln.length / s.rate) || null;
 	}
 
+	/** Binary search in a sorted list of times: index of the first entry at or after t
+	    (the last index if t is past the end), or -1 for an empty list. */
 	function nearest(times, t) {
 		let lo = 0, hi = times.length - 1;
 		if (hi < 0) return -1;
@@ -273,6 +316,7 @@
 		return lo;
 	}
 
+	/** Move the playhead to t (kept inside the loaded start..end) and redraw. */
 	function seek(t) {
 		if (!player) return;
 		playhead = Math.min(Math.max(t, player.start), player.end);
@@ -280,6 +324,9 @@
 	}
 
 	let lastRender = 0;
+	/** Draw everything for the current playhead: scrub bar (0..10000 steps), time text,
+	    3 cycles of waveform centred on the playhead, the readouts, and a redraw of the
+	    RMS/frequency/day charts so their playhead lines move. */
 	function render() {
 		const span = player.end - player.start;
 		$("pb-scrub").value = span > 0 ? Math.round(((playhead - player.start) / span) * 10000) : 0;
@@ -288,6 +335,7 @@
 
 		const seg = segmentAt(playhead);
 		if (seg) {
+			// center = playhead as a (fractional) sample index; take 1.5 cycles each side
 			const center = (playhead - seg.t0) * seg.rate;
 			const half = Math.round((1.5 * seg.rate) / cfg.nominal_hz);
 			const from = Math.max(0, Math.floor(center) - half);
@@ -300,6 +348,7 @@
 			scope.setData([[], [], [], []]);
 			$("ro-inst").textContent = "gap";
 		}
+		// RMS readout uses the max value of the summary row at the playhead
 		const i = nearest(player.rms.t, playhead);
 		const v = i >= 0 ? player.rms.max[i] : null;
 		$("ro-rms").textContent = PQ.num(v, 2, " V");
@@ -311,6 +360,13 @@
 		dayChart.redraw(false);
 	}
 
+	// ============================================================== play / pause and animation loop
+	// Playing uses requestAnimationFrame: the browser calls frame() before each screen
+	// refresh (about 60 times a second; paused while the tab is hidden). Each frame
+	// moves the playhead by the real time since the last frame × the chosen speed,
+	// so playback runs at the right speed however fast the computer draws.
+
+	/** Start or stop playback. Starting at the end rewinds to the start first. */
 	function setPlaying(on) {
 		playing = on && !!player;
 		$("pb-play").textContent = playing ? "⏸ Pause" : "▶ Play";
@@ -322,12 +378,17 @@
 	}
 
 	let lastFrame = 0;
+	/** One animation step (now = ms timestamp from requestAnimationFrame). */
 	function frame(now) {
 		if (!playing) return;
 		const dt = (now - lastFrame) / 1000;
 		lastFrame = now;
 		playhead += dt * Number($("pb-speed").value);
 		if (playhead >= player.end) {
+			// Range auto-advance: at the end of a 2-minute range, stop this loop and load
+			// the next 2 minutes; loadRange(..., true) starts playing again when it arrives.
+			// "playing" is cleared directly (not via setPlaying) so the button keeps showing Pause.
+			// An event clip just stops at its end.
 			if (player.mode === "range") {
 				const t = player.end;
 				playing = false;
@@ -344,7 +405,11 @@
 		if (playing) requestAnimationFrame(frame);
 	}
 
-	const cycle = () => 1 / cfg.nominal_hz;
+	// ============================================================== controls
+	// Buttons, scrub bar and keys: Space = play/pause, ← / → = one cycle back/forward.
+	// Keys are ignored while typing in a box or using a list/slider, so they keep
+	// their normal behaviour there.
+	const cycle = () => 1 / cfg.nominal_hz;   // one cycle, in seconds
 	$("pb-play").onclick = () => setPlaying(!playing);
 	$("pb-start").onclick = () => seek(player.start);
 	$("pb-back").onclick = () => { setPlaying(false); seek(playhead - cycle()); };
@@ -360,6 +425,9 @@
 	});
 
 	// ============================================================== start
+	// Get the settings and the Pi's UTC offset once from /api/live, then open what the
+	// URL asks for: ?event=<id> (e.g. a Play link on the Dashboard), ?t=<epoch s>
+	// (a timeline moment), or else today's timeline.
 	(async function init() {
 		try {
 			const live = await PQ.api("/api/live");

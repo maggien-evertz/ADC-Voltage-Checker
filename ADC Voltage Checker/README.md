@@ -1,7 +1,8 @@
 # AC Power Quality Monitor
 
 Records the AC supply through the ISO ADC 7 (AMC131M03) box on a Raspberry Pi 5,
-detects sags, swells, interruptions, spikes and high neutral-ground voltage, and
+detects sags, swells, interruptions, brownouts, spikes, distorted (misshapen)
+waves and high neutral-ground voltage, and
 lets you replay any moment of the last 30 days in a browser. Events can be
 exported for the AMETEK Asterion to replay into other equipment.
 
@@ -60,6 +61,13 @@ of the current page (←/→ or Next/Back, Esc to stop).
   interruption < 10% of nominal; spike = instantaneous voltage > 120% of the
   nominal peak; neutral-ground > 5 V. All adjustable on the Settings page.
   A large spike also lifts that cycle's RMS, so it can log a very short swell too.
+* Brownout: RMS below 95% for more than 60 s (a sag lasting 60 s also becomes
+  a brownout). The event starts when the voltage first went low.
+* Distortion (wave shape): a cycle differs in shape from the cycle before by
+  more than 8% (notches, clipping, ringing; size and frequency are ignored), or THD over 10
+  cycles is above 8%. THD is also shown live on the Dashboard and Wall display.
+  Shape/THD aren't checked for ~22 cycles after a sag/swell/interruption starts
+  or ends, or after a spike, since those steps are logged already.
 
 ## What is stored (data/)
 
@@ -75,8 +83,8 @@ their clips). If free space drops below 2 GB the oldest recording goes first.
 
 Playback -> an event -> **Export CSV** or **Export ABW** downloads one file named
 after the event's date, time and type (e.g. `2026-12-04_14-32-05_Swell.abw`).
-It holds the event's worst cycle (deepest sag/interruption, highest swell,
-largest spike, highest N-G) in Virtual Panels' format, the same as `test.abw` /
+It holds the event's worst cycle (deepest sag/interruption/brownout, highest
+swell, largest spike, highest N-G, least sine-like cycle for distortion) in Virtual Panels' format, the same as `test.abw` /
 `test2.csv`: the file name, then 1024 lines of `degrees,value` (value 1.0 =
 full-scale peak of the range set under Settings -> "Asterion voltage range",
 default 200 V = 282.8 V).

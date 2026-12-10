@@ -34,7 +34,12 @@
 	</style>
 </head>
 <body>
+	<!-- Wall display (/wall): a full-screen version of the dashboard for a dedicated monitor.
+	     The readings, charts and events are filled by js/live.js, the same as the dashboard,
+	     but the event list shows only unacknowledged events. The script at the bottom
+	     handles Display Options and fullscreen. No Help button on this page. -->
 	<div class="wall">
+		<!-- header: name and pills, clock, Display Options menu, Fullscreen, exit to dashboard -->
 		<header>
 			<div class="site"><b id="site-name">AC Power Quality Monitor</b><span class="pills" id="pills"></span></div>
 			<div class="clock" id="clock">--:--:--</div>
@@ -52,6 +57,8 @@
 			</div>
 		</header>
 
+		<!-- panels: each data-panel can be hidden from Display Options.
+		     Left column = charts; right column (#side) = status, measurements, events, counts. -->
 		<div class="grid-wall" id="grid">
 			<div class="left" id="left">
 				<section class="card scope" data-panel="scope">
@@ -94,6 +101,7 @@
 					<div class="kv"><span>Frequency</span><b id="v-freq">--</b></div>
 					<div class="kv"><span>Line-Ground</span><b id="v-lg">--</b></div>
 					<div class="kv"><span>Neutral-Ground</span><b id="v-ng">--</b></div>
+					<div class="kv"><span>THD</span><b id="v-thd">--</b></div>
 					<div class="kv"><span>Nominal</span><b id="v-nominal">--</b></div>
 					<div class="kv"><span>Sample rate</span><b id="v-rate">--</b></div>
 				</section>
@@ -115,6 +123,10 @@
 	<script src="/static/js/live.js"></script>
 	<script>
 		"use strict";
+		// ---------------------------------------------------------------- display options
+		// Which panels are shown is saved in this browser (localStorage), not on the Pi,
+		// so each wall screen keeps its own choice. A panel is shown unless it was unticked.
+		// [data-panel key, label in the menu]
 		const PANELS = [
 			["scope", "Live Waveform"], ["rms", "RMS Voltage"], ["freq", "Frequency"],
 			["status", "Voltage Status"], ["metrics", "Measurements"], ["events", "Unacknowledged Events"], ["counts", "Today's Counts"],
@@ -123,6 +135,8 @@
 		let shown = {};
 		try { shown = JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch (_) { shown = {}; }
 
+		/** Show/hide the panels. If one whole column ends up empty, hide it and let the
+		    other column use the full width. */
 		function applyPanels() {
 			for (const [key] of PANELS) {
 				const el = document.querySelector(`[data-panel="${key}"]`);
@@ -143,10 +157,14 @@
 		});
 		applyPanels();
 
+		// The menu opens on its button and closes on any click outside it.
 		const drop = document.getElementById("drop");
 		document.getElementById("menu-btn").addEventListener("click", () => { drop.hidden = !drop.hidden; });
 		document.addEventListener("pointerdown", (e) => { if (!document.getElementById("show-menu").contains(e.target)) drop.hidden = true; });
 
+		// ---------------------------------------------------------------- fullscreen and keys
+		// F = fullscreen on/off. Esc leaves fullscreen (the browser does that itself);
+		// pressed when not in fullscreen it goes back to the dashboard.
 		// Browsers only allow fullscreen after a click or key press.
 		const fsBtn = document.getElementById("fs-btn");
 		async function toggleFullscreen() {
@@ -162,6 +180,7 @@
 			else if (e.key === "Escape" && !document.fullscreenElement) location.href = "/";
 		});
 
+		// Start the live readings (js/live.js); the event list shows only unacknowledged events.
 		PQ.startLive({ eventSource: "unacked" });
 	</script>
 </body>

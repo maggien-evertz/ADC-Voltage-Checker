@@ -7,6 +7,10 @@
 	<link rel="stylesheet" href="/static/css/app.css">
 </head>
 <body>
+	<!-- Settings (/settings). Filled by js/settings.js. Every box with data-setting="<name>"
+	     loads from and auto-saves to /api/settings under that name. The Help button is added by js/help.js. -->
+
+	<!-- header: site name, page links, status pills (from /api/system), Pi clock, wall display link -->
 	<header class="topbar">
 		<span class="brand" id="site-name">AC Power Quality Monitor</span>
 		<nav class="nav">
@@ -53,6 +57,10 @@
 					<label class="field">Hysteresis (%) <input type="number" step="0.5" data-setting="hysteresis_pct"><small>event ends this far back inside the limit</small></label>
 					<label class="field">Spike above (% of peak) <input type="number" step="1" data-setting="spike_pct"><small>instantaneous L-N vs nominal × √2</small></label>
 					<label class="field">Neutral-Ground warning (V) <input type="number" step="0.5" data-setting="ng_warn_v"></label>
+					<label class="field">Brownout below (%) <input type="number" step="0.5" data-setting="brownout_pct"><small>between the sag limit and 100%</small></label>
+					<label class="field">Brownout after (s) <input type="number" step="1" data-setting="brownout_s"><small>how long it must stay low; longer sags also count</small></label>
+					<label class="field">Distortion: THD above (%) <input type="number" step="0.5" data-setting="thd_pct"><small>total harmonic distortion of L-N</small></label>
+					<label class="field">Distortion: shape change above (%) <input type="number" step="0.5" data-setting="shape_pct"><small>one cycle vs the one before (notches, clipping)</small></label>
 				</div>
 				<div class="btns"><button class="btn sm" id="nominal-btn">Use current reading as nominal</button></div>
 				<p class="msg" id="nominal-msg"></p>
@@ -74,7 +82,7 @@
 					<span class="hint">removes events and their clips; the continuous recording stays</span></div>
 			</div>
 
-			<!-- system -->
+			<!-- system (reader, sample rate, missed samples; refreshed every 2 s) -->
 			<div class="card">
 				<h2>System</h2>
 				<div id="system-stats"></div>
@@ -113,6 +121,7 @@
 		</section>
 	</main>
 
+	<!-- "Set date/time manually..." dialog, opened by settings.js -->
 	<dialog id="manual-dialog">
 		<h3>Set Pi date &amp; time</h3>
 		<p>Enter the time in the <strong>Pi's local timezone</strong>, not your computer's.</p>
@@ -127,6 +136,7 @@
 		</div>
 	</dialog>
 
+	<!-- scripts: shared helpers, help, then this page (no charts here, so no uPlot) -->
 	<script src="/static/js/common.js"></script>
 	<script src="/static/js/help.js"></script>
 	<script src="/static/js/settings.js"></script>

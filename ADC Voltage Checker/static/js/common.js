@@ -1,19 +1,39 @@
-/* Shared helpers for every page: API calls, Pi-local time formatting, header. */
+/* Shared helpers for every page: API calls, Pi-local time formatting, header.
+   Loaded first on every page. Everything is hung on one global object, PQ, so the
+   other scripts (charts.js, live.js, playback.js, settings.js, help.js) can use it. */
 "use strict";
 
 const PQ = (window.PQ = window.PQ || {});
 
-PQ.KIND_LABEL = { SAG: "Sag", SWELL: "Swell", INTERRUPTION: "Interruption", SPIKE: "Spike", NG_HIGH: "Neutral-Ground High" };
-PQ.KIND_ORDER = ["SAG", "SWELL", "INTERRUPTION", "SPIKE", "NG_HIGH"];
+// Event types as the server names them -> text shown on the pages, and their colour variable in app.css.
+PQ.KIND_LABEL = { SAG: "Sag", SWELL: "Swell", INTERRUPTION: "Interruption", BROWNOUT: "Brownout", SPIKE: "Spike",
+	NG_HIGH: "Neutral-Ground High", DISTORTION: "Distortion" };
+PQ.KIND_COLOR = { SAG: "--sag", SWELL: "--swell", INTERRUPTION: "--interruption", BROWNOUT: "--brownout", SPIKE: "--spike",
+	NG_HIGH: "--ng", DISTORTION: "--distortion" };
+PQ.KIND_ORDER = ["SAG", "SWELL", "INTERRUPTION", "BROWNOUT", "SPIKE", "NG_HIGH", "DISTORTION"];
+// Pi's offset from UTC in seconds. Starts as the browser's own offset as a guess; the pages
+// replace it with the Pi's real offset (tz_offset_s from /api/live or /api/system).
 PQ.tzOffset = -new Date().getTimezoneOffset() * 60;   // replaced by the Pi's offset from /api/live
 
 // ---------------------------------------------------------------- API
+// Every request to the Pi goes through PQ.api(). Changes (POST) must carry the
+// X-Dashboard-Token header or the server answers 403 (see check_token in pqmon/web.py).
+// The token comes from GET /api/session. Another website can't read that reply, so it
+// can't forge changes. The promise is kept, so the token is fetched only once per page
+// load. The server makes a new token each time it starts, so after a Pi/server restart
+// a POST fails with "Invalid request token. Reload the page." until the page is reloaded.
 let tokenPromise = null;
-PQ.token = () => (tokenPromise ||= fetch("/api/session", { cache: "no-store" }).then((r) => r.json()).then((d) => d.token));
+const token = () => (tokenPromise ||= fetch("/api/session", { cache: "no-store" }).then((r) => r.json()).then((d) => d.token));
 
 const inFlight = new Set();             // polling requests still waiting for the Pi (see wake-up below)
 let pollStarting = false;               // true while a poller is starting its request
 
+/** Call a JSON API route on the Pi and return the parsed reply.
+    GET by default; any other method sends `body` as JSON with the token header.
+    Throws an Error with the server's "error" text on a non-2xx reply.
+    Each call has its own AbortController: it cancels the request after `timeout` ms
+    (so a hung connection can't leave the page waiting forever), and wake() below
+    uses it to cancel stuck background polls. */
 PQ.api = async function (path, { method = "GET", body, timeout = 10000 } = {}) {
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), timeout);
@@ -21,14 +41,14 @@ PQ.api = async function (path, { method = "GET", body, timeout = 10000 } = {}) {
 	try {
 		const headers = {};
 		if (method !== "GET") {
-			headers["X-Dashboard-Token"] = await PQ.token();
+			headers["X-Dashboard-Token"] = await token();
 			headers["Content-Type"] = "application/json";
 		}
 		const response = await fetch(path, {
 			method, headers, cache: "no-store", signal: controller.signal,
 			body: body === undefined ? undefined : JSON.stringify(body),
 		});
-		const data = await response.json().catch(() => ({}));
+		const data = await response.json().catch(() => ({}));   // non-JSON reply (e.g. proxy error page) -> {}
 		if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
 		return data;
 	} catch (err) {
@@ -45,8 +65,15 @@ PQ.api = async function (path, { method = "GET", body, timeout = 10000 } = {}) {
 	}
 };
 
+// ---------------------------------------------------------------- polling
+// The pages have no push connection to the Pi; they ask for fresh data on a timer.
 /** Run fn now and then every ms, waiting for each run to finish (no pile-up).
-    While the tab is hidden it slows to every 5 s; when it's shown again it runs at once. */
+    While the tab is hidden it slows to every 5 s; when it's shown again it runs at once.
+    The next run is scheduled only after the last one ends, so a slow Pi never gets a
+    queue of overlapping requests. Slowing down in hidden tabs saves the Pi work when
+    nobody is looking. Returns a function that stops the poller.
+    p.kick() runs it again right away (used by wake()); if a run is in progress it
+    sets p.again so the next run starts with no delay. */
 const pollers = new Set();
 PQ.poll = function (fn, ms) {
 	const p = { timer: null, running: false, again: false, stopped: false };
@@ -56,7 +83,9 @@ PQ.poll = function (fn, ms) {
 		p.running = true;
 		try {
 			pollStarting = true;
-			const run = fn();                   // fn's first PQ.api call starts in here, so it gets marked
+			// fn's first PQ.api call starts in here, so it gets marked. Only that first
+			// (synchronous) part is marked; anything fn awaits later is not.
+			const run = fn();
 			pollStarting = false;
 			await run;
 		} catch (err) {
@@ -80,7 +109,11 @@ PQ.poll = function (fn, ms) {
 // Chrome throttling, back/forward cache, laptop sleep). Coming back, requests can be
 // stuck on a dead connection and timers can be far in the future, so the page looked
 // frozen until a refresh. Instead: cancel anything stuck and refresh everything now.
+// Only background polls are cancelled (aborted with reason "wake", which PQ.api turns
+// into a quiet retry); a load or save the user clicked is left alone.
 let lastWake = 0;
+/** Cancel stuck polls and run every poller now. Several of the events below can
+    fire together on one wake-up, so repeats within 500 ms are ignored. */
 function wake() {
 	if (document.hidden || Date.now() - lastWake < 500) return;
 	lastWake = Date.now();
@@ -92,7 +125,10 @@ document.addEventListener("resume", wake);              // page un-frozen (Chrom
 window.addEventListener("pageshow", (e) => { if (e.persisted) wake(); });   // restored by Back/Forward
 window.addEventListener("online", wake);
 
-/** Trigger a file download from a same-origin URL (keeps the page). */
+// ---------------------------------------------------------------- downloads, messages, delete all
+/** Trigger a file download from a same-origin URL (keeps the page).
+    Used for the export routes (/api/events/<id>/export, /api/range.csv, /api/logs/export),
+    which reply with a "Content-Disposition: attachment" file. */
 PQ.download = function (url) {
 	const link = document.createElement("a");
 	link.href = url;
@@ -102,7 +138,9 @@ PQ.download = function (url) {
 	link.remove();
 };
 
-/** Short message that pops up at the top of the page and fades away. */
+/** Short message that pops up at the top of the page and fades away.
+    ok = false shows it in red and keeps it up longer (6 s instead of 2.5 s).
+    The #toast element is created on first use; its look is in app.css (.toast). */
 let toastTimer = null;
 PQ.toast = function (text, ok = true) {
 	let el = document.getElementById("toast");
@@ -121,7 +159,9 @@ PQ.toast = function (text, ok = true) {
 };
 
 /** "Delete all events..." (Dashboard, Playback, Settings): confirm, delete, tell the page.
-    Pages listen for the "pq:events-deleted" event to refresh their lists. */
+    Pages listen for the "pq:events-deleted" event to refresh their lists.
+    Calls POST /api/events/delete-all with confirmed: true (the server refuses without it).
+    The dialog is built here each time and removed again when it closes. */
 PQ.deleteAllEvents = function () {
 	const dialog = document.createElement("dialog");
 	dialog.innerHTML = `
@@ -159,22 +199,30 @@ PQ.deleteAllEvents = function () {
 };
 
 // ---------------------------------------------------------------- formatting (always Pi local time)
+// Times from the server are epoch seconds (UTC). To show them in the Pi's local time
+// whatever timezone the browser is in, add the Pi's UTC offset (PQ.tzOffset, seconds)
+// and then read the date with the getUTC...() methods, which ignore the browser's zone.
 const piDate = (t) => new Date((t + PQ.tzOffset) * 1000);
 const pad = (n, w = 2) => String(n).padStart(w, "0");
+/** "HH:MM:SS" (or "HH:MM:SS.mmm" with ms) in Pi time; "--" for no value. */
 PQ.fmtTime = (t, ms = false) => {
 	if (t == null) return "--";
 	const d = piDate(t);
 	return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}` + (ms ? "." + pad(d.getUTCMilliseconds(), 3) : "");
 };
+/** "YYYY-MM-DD" in Pi time (the same form as the Playback date box and /api/day). */
 PQ.fmtDate = (t) => { const d = piDate(t); return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`; };
 PQ.fmtDateTime = (t, ms) => `${PQ.fmtDate(t)} ${PQ.fmtTime(t, ms)}`;
+/** Event length as ms, s or "min s". No length (null) means the event hasn't ended. */
 PQ.fmtDuration = (s) => {
 	if (s == null) return "ongoing";
 	if (s < 1) return `${Math.round(s * 1000)} ms`;
 	if (s < 60) return `${s.toFixed(s < 10 ? 2 : 1)} s`;
 	return `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
 };
+/** Number with fixed decimals and a unit, or "--" if missing (the server sends NaN as null). */
 PQ.num = (v, digits = 1, unit = "") => (v == null || !isFinite(v) ? "--" : v.toFixed(digits) + unit);
+/** Escape text before putting it into innerHTML, so it shows as text and not as markup. */
 PQ.esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 /** One-line description of an event's worst value. */
@@ -182,6 +230,8 @@ PQ.worst = (e) => {
 	if (e.kind === "NG_HIGH") return `${PQ.num(e.worst_v, 1)} V N-G`;
 	if (e.kind === "SPIKE") return `${PQ.num(e.worst_v, 0)} V peak (${PQ.num(e.max_pct, 0)}%)`;
 	if (e.kind === "SWELL") return `${PQ.num(e.max_pct, 1)}% · ${PQ.num(e.worst_v, 1)} V`;
+	// DISTORTION: max_pct = worst cycle-to-cycle shape change, thd_pct = worst THD
+	if (e.kind === "DISTORTION") return `THD ${PQ.num(e.thd_pct, 1)}% · shape change ${PQ.num(e.max_pct, 1)}%`;
 	return `${PQ.num(e.min_pct, 1)}% · ${PQ.num(e.worst_v, 1)} V`;
 };
 
@@ -191,10 +241,12 @@ PQ.header = function () {
 	const here = location.pathname.replace(/\/$/, "") || "/";
 	document.querySelectorAll(".nav a").forEach((a) => a.classList.toggle("on", a.getAttribute("href") === here));
 	const clock = document.getElementById("clock");
+	// The browser's own clock shown in Pi time (no request to the Pi), updated twice a second.
 	if (clock) setInterval(() => { clock.textContent = PQ.fmtTime(Date.now() / 1000); }, 500);
 };
 
-/** Status pills from a /api/live reply. */
+/** Status pills from a /api/live reply (the Settings page passes the "live" part of
+    /api/system, which has the same fields except storage_error). */
 PQ.renderPills = function (el, live) {
 	if (!el) return;
 	const pills = [];

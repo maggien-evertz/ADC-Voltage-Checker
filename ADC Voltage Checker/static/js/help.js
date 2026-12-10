@@ -1,23 +1,31 @@
 /* Help button (top right of every page): a help panel that explains the nominal
    baseline, the event criteria with the live thresholds and each part of the
-   page, plus a step-by-step walkthrough of the current page. */
+   page, plus a step-by-step walkthrough of the current page.
+   Loaded on the Dashboard, Playback and Settings pages (not the wall display).
+   The button, panel and tour boxes are all created here; the pages' HTML has none of them.
+   The only request is GET /api/settings, each time the panel opens, for the live thresholds. */
 "use strict";
 
 (function () {
+	// Which page we're on, from the URL path; picks the tour and the "This page" text.
 	const PAGE = { "/": "dashboard", "/playback": "playback", "/settings": "settings" }[location.pathname.replace(/\/$/, "") || "/"] || "dashboard";
 
 	// ============================================================== walkthrough steps per page
 	// el: CSS selector; card: highlight the surrounding card instead of the element itself
+	// title/text: shown in the tour box (text may contain HTML such as <b>).
+	// Steps whose element is missing or hidden are skipped when the tour starts (see startTour).
+	// To add a step, add a line here in the order it should appear.
 	const TOURS = {
 		dashboard: [
 			{ el: ".nav", title: "Pages", text: "<b>Dashboard</b> shows the live power. <b>Playback</b> replays recorded events and the continuous recording. <b>Settings</b> holds calibration, the nominal voltage and the event limits." },
 			{ el: ".pills", title: "Status", text: "<b>Monitoring</b> means samples are arriving from the ADC. <b>REC</b> shows the continuous recording is running. <b>Capturing event</b> appears while an event is being recorded at full rate." },
 			{ el: "#clock", title: "Pi time", text: "All times on these pages are the Raspberry Pi's local time, not your computer's." },
-			{ el: "#status-tile", title: "Line-Neutral voltage", text: "The main reading: Line-Neutral RMS voltage, refreshed every half cycle. The state word and coloured edge change to <b>SAG</b>, <b>SWELL</b> or <b>INTERRUPTION</b> while an event is happening." },
+			{ el: "#status-tile", title: "Line-Neutral voltage", text: "The main reading: Line-Neutral RMS voltage, refreshed every half cycle. The state word and coloured edge change to <b>SAG</b>, <b>SWELL</b>, <b>INTERRUPTION</b> or <b>BROWNOUT</b> while an event is happening. A <b>DISTORTION</b> flag appears while the wave is misshapen." },
 			{ el: ".pctbar-wrap", title: "% of nominal", text: "The bar shows the voltage as a percentage of the nominal voltage. The marks are the interruption, sag and swell limits, so you can see how close the supply is to an event." },
 			{ el: "#v-freq", card: ".tile", title: "Frequency", text: "Measured from the zero crossings of the waveform and averaged over the last 10 cycles." },
 			{ el: "#v-ng", card: ".tile", title: "Neutral-Ground", text: "Voltage between neutral and ground (CH1). Normally only a few volts on wall power. A high value can mean a wiring or neutral problem and raises a <b>Neutral-Ground High</b> event." },
 			{ el: "#v-lg", card: ".tile", title: "Line-Ground", text: "Voltage between line and ground (CH0). Line-Neutral is calculated as Line-Ground minus Neutral-Ground." },
+			{ el: "#v-thd", card: ".tile", title: "THD", text: "Total harmonic distortion of Line-Neutral over the last 10 cycles: how far the wave is from a pure sine. Mains is usually 1-5%. Above the limit raises a <b>Distortion</b> event." },
 			{ el: "#scope-chart", card: ".card", title: "Live waveform", text: "Three cycles of the actual waveform at full rate, starting at a rising zero crossing so it stays still. The red dashed lines are the spike limit." },
 			{ el: "#event-list", card: ".card", title: "Recent events", text: "The latest events. An event that is still happening pulses. Click <b>Play</b> to replay one in Playback, or <b>Ack</b> to mark it as seen (the wall display only lists events that haven't been acknowledged). <b>Ack all</b> marks every event as seen at once, and <b>Delete all</b> permanently removes the recorded events." },
 			{ el: "#rms-chart", card: ".card", title: "RMS voltage trend", text: "The last 10 minutes of Line-Neutral RMS (min/max per 50 ms) with the sag and swell limits drawn in." },
@@ -29,11 +37,11 @@
 		playback: [
 			{ el: "#day-chart", card: ".card", title: "Timeline", text: "One day of Line-Neutral RMS (min/max per minute) with events marked. Use the arrows or the date box to change day. <b>Click anywhere</b> to play that moment from the continuous recording." },
 			{ el: "#player", title: "Player", text: "Plays the selected event or moment. Events play from the full-rate clip (about 8000 samples/s, 2 s before and after the event); timeline moments play from the continuous recording (about 600 samples/s)." },
-			{ el: ".player-controls", title: "Controls", text: "Play/pause, step one cycle back or forward (← / → keys), choose the speed and drag the scrub bar. Slow speeds like 0.05× let you watch the waveform change cycle by cycle.", optional: true },
-			{ el: ".readouts", title: "Readouts", text: "The values at the playhead: RMS of the cycle, % of nominal, frequency and the instantaneous voltage.", optional: true },
-			{ el: "#pb-scope", title: "Waveform", text: "Three cycles around the playhead (white dashed line).", optional: true },
-			{ el: "#pb-rms", title: "RMS and frequency", text: "RMS and frequency over the whole clip. The coloured dashed lines mark where the event starts and ends. Click to jump there.", optional: true },
-			{ el: "#pb-actions", title: "Export", text: "<b>Export CSV</b> and <b>Export ABW</b> download one cycle as a 1024-point waveform file for the Asterion's Virtual Panels. The picker chooses which: the event's <b>Worst cycle</b>, or the <b>Cycle at playhead</b> (move it with the scrub bar or ◀| |▶).", optional: true },
+			{ el: ".player-controls", title: "Controls", text: "Play/pause, step one cycle back or forward (← / → keys), choose the speed and drag the scrub bar. Slow speeds like 0.05× let you watch the waveform change cycle by cycle." },
+			{ el: ".readouts", title: "Readouts", text: "The values at the playhead: RMS of the cycle, % of nominal, frequency and the instantaneous voltage." },
+			{ el: "#pb-scope", title: "Waveform", text: "Three cycles around the playhead (white dashed line)." },
+			{ el: "#pb-rms", title: "RMS and frequency", text: "RMS and frequency over the whole clip. The coloured dashed lines mark where the event starts and ends. Click to jump there." },
+			{ el: "#pb-actions", title: "Export", text: "<b>Export CSV</b> and <b>Export ABW</b> download one cycle as a 1024-point waveform file for the Asterion's Virtual Panels. The picker chooses which: the event's <b>Worst cycle</b>, or the <b>Cycle at playhead</b> (move it with the scrub bar or ◀| |▶)." },
 			{ el: "#ev-rows", card: ".card", title: "Events", text: "Every event of the chosen day. Filter by type, tick <b>Keep</b> to protect an event from the 30-day cleanup, click <b>Play</b> to load it, or export it for the Asterion. <b>Delete all events...</b> permanently removes every event (Keep events only if you tick the box)." },
 		],
 		settings: [
@@ -49,6 +57,7 @@
 	};
 
 	// ============================================================== help panel content
+	// Fixed text for the "This page" part of the panel, one entry per page.
 	const PAGE_HELP = {
 		dashboard: `
 			<p>The top tile is the <b>Line-Neutral voltage</b> with its state (Normal, Sag, Swell, Interruption) and a bar showing it as a % of nominal with the event limits marked.
@@ -67,8 +76,11 @@
 			<p><b>Pi Date &amp; Time</b> keeps the timestamps correct and the <b>Log</b> lists events and errors.</p>`,
 	};
 
+	/** p % of the nominal voltage, as volts text. */
 	const pct = (p, nominal) => `${(nominal * p / 100).toFixed(1)} V`;
 
+	/** The event criteria table, filled with the live settings c (from /api/settings).
+	    It describes the rules in pqmon/dsp.py; if those change, update this text too. */
 	function criteria(c) {
 		const n = c.nominal_v;
 		const peak = (c.spike_pct / 100 * n * Math.SQRT2).toFixed(0);
@@ -94,6 +106,10 @@
 						<td>RMS drops below <b>${c.interruption_pct}%</b>. A sag that falls this low becomes an interruption.</td>
 						<td>V &lt; ${pct(c.interruption_pct, n)}</td>
 						<td>RMS is back above ${c.sag_pct + h}% (${pct(c.sag_pct + h, n)})</td></tr>
+					<tr><td><span class="tag BROWNOUT">Brownout</span><br><small>(long undervoltage)</small></td>
+						<td>RMS stays below <b>${c.brownout_pct}%</b> for longer than <b>${PQ.fmtDuration(c.brownout_s)}</b>. A sag that lasts that long becomes a brownout. The start time is when the voltage first went low.</td>
+						<td>V &lt; ${pct(c.brownout_pct, n)} for ${PQ.fmtDuration(c.brownout_s)}</td>
+						<td>RMS is back above ${c.brownout_pct + h}% (${pct(c.brownout_pct + h, n)})</td></tr>
 					<tr><td><span class="tag SPIKE">Spike</span></td>
 						<td>The instantaneous Line-Neutral voltage goes above <b>${c.spike_pct}%</b> of the nominal peak (V<sub>nom</sub> × √2). A large spike can also show up as a short swell.</td>
 						<td>|V| &gt; ${peak} V peak</td>
@@ -102,11 +118,18 @@
 						<td>Neutral-Ground RMS rises above <b>${PQ.num(c.ng_warn_v, 1)} V</b>. Usually points to a wiring, neutral or load-balance problem.</td>
 						<td>V<sub>N-G</sub> &gt; ${PQ.num(c.ng_warn_v, 1)} V</td>
 						<td>Back below ${PQ.num(0.8 * c.ng_warn_v, 1)} V</td></tr>
+					<tr><td><span class="tag DISTORTION">Distortion</span><br><small>(abnormal wave shape)</small></td>
+						<td>Either check: a cycle's <b>shape</b> differs from the cycle before by more than <b>${c.shape_pct}%</b> (notch, clipped or flat top, ringing),
+						or the <b>THD</b> over 10 cycles is above <b>${c.thd_pct}%</b> (steady harmonic distortion). Size is ignored, so a sag or brownout alone isn't distortion.
+						Not checked for about 22 cycles after a sag/swell/interruption starts or ends, or after a spike, as those are already logged.</td>
+						<td>shape &gt; ${c.shape_pct}% or THD &gt; ${c.thd_pct}%</td>
+						<td>No misshapen cycle for 1 s and THD below ${PQ.num(0.9 * c.thd_pct, 1)}%</td></tr>
 				</tbody>
 			</table>
 			<p class="hint"><b>Hysteresis (${h}%):</b> an event only ends once the voltage is back inside the limit by this margin, so a voltage hovering right at a limit doesn't start and stop dozens of events.</p>`;
 	}
 
+	// Fixed text shown on every page, below "This page".
 	const GENERAL = `
 		<h3>Measurements</h3>
 		<ul>
@@ -114,6 +137,7 @@
 			<li><b>Line-Neutral</b> = Line-Ground − Neutral-Ground. This is the voltage the equipment sees and the one every event (except Neutral-Ground High) is based on.</li>
 			<li><b>RMS</b> is calculated over one full cycle and refreshed every half cycle, so a dip as short as half a cycle is caught.</li>
 			<li><b>Frequency</b> comes from the rising zero crossings of the waveform, averaged over 10 cycles.</li>
+			<li><b>THD</b> (total harmonic distortion) is the size of harmonics 2 to 40 relative to the fundamental, measured over 10 cycles of Line-Neutral.</li>
 			<li>The ADC samples at about <b>8000 samples/s</b> (about 133 per 60 Hz cycle).</li>
 		</ul>
 		<h3>Recording</h3>
@@ -133,6 +157,9 @@
 		</ul>`;
 
 	// ============================================================== build the button and panel
+	/** Add the Help button to the end of the header (.topbar), plus the slide-in panel
+	    (.help-panel) and the dark shade behind it (.help-shade). Clicking the shade,
+	    ✕ or Esc closes the panel. Runs once the page's HTML has loaded. */
 	function build() {
 		const topbar = document.querySelector(".topbar");
 		if (!topbar) return;
@@ -169,6 +196,7 @@
 		document.body.appendChild(shade);
 
 		const close = () => { panel.hidden = true; shade.hidden = true; };
+		// The thresholds are fetched every time the panel opens, so they're never out of date.
 		const open = async () => {
 			panel.hidden = false;
 			shade.hidden = false;
@@ -187,8 +215,16 @@
 	}
 
 	// ============================================================== walkthrough
-	let tour = null;
+	// Two extra elements while a tour runs:
+	//   .tour-spot  a see-through box placed exactly over the current part. Its huge
+	//               shadow (app.css) darkens the rest of the screen, so the part looks
+	//               lit up. It ignores the mouse, so the page underneath still works.
+	//   .tour-box   the text with Back / Next / Skip.
+	// Both use position: fixed, i.e. screen coordinates, so they must be moved again
+	// whenever the page scrolls or the window is resized (place()).
+	let tour = null;                    // { steps, index, spot, box } while a tour runs, else null
 
+	/** Start the walkthrough of this page. */
 	function startTour() {
 		const steps = TOURS[PAGE].map((s) => {
 			let el = document.querySelector(s.el);
@@ -211,12 +247,15 @@
 			else if (action === "back") go(tour.index - 1);
 			else if (action === "end") endTour();
 		});
+		// "true" = capture phase: also catches scrolling inside inner boxes (e.g. a table),
+		// and gets the keys before the page's own handlers.
 		window.addEventListener("resize", place);
 		window.addEventListener("scroll", place, true);
 		document.addEventListener("keydown", tourKeys, true);
 		go(0);
 	}
 
+	/** Tour keys: → or Enter = next, ← = back, Esc = stop. Other keys pass through. */
 	function tourKeys(e) {
 		if (!tour) return;
 		if (e.key === "Escape") endTour();
@@ -227,6 +266,8 @@
 		e.stopPropagation();       // keep the player's ←/→ shortcuts from firing too
 	}
 
+	/** Show step `index`: fill the tour box, scroll the part into the middle of the screen
+	    and place the spotlight. Going past the last step ends the tour. */
 	function go(index) {
 		if (index < 0) return;
 		if (index >= tour.steps.length) return endTour();
@@ -249,6 +290,9 @@
 		tour.box.querySelector("[data-tour=next]").focus({ preventScroll: true });
 	}
 
+	/** Position the spotlight over the current part (with a 6 px margin) and the text box
+	    next to it, kept at least 8 px inside the window. getBoundingClientRect() gives
+	    screen coordinates, which match the position: fixed of both elements. */
 	function place() {
 		if (!tour) return;
 		const r = tour.steps[tour.index].node.getBoundingClientRect();
@@ -259,11 +303,13 @@
 		const margin = 14;
 		let top = r.bottom + pad + margin;
 		if (top + box.height > innerHeight - 8) top = r.top - pad - margin - box.height;
+		// no room above either (a very tall part): put it over the top of the part, inside the window
 		if (top < 8) top = Math.min(innerHeight - box.height - 8, Math.max(8, r.top + 8));
 		const left = Math.min(Math.max(8, r.left), innerWidth - box.width - 8);
 		Object.assign(tour.box.style, { left: `${left}px`, top: `${top}px` });
 	}
 
+	/** Remove the tour elements and listeners. */
 	function endTour() {
 		if (!tour) return;
 		tour.spot.remove();
@@ -274,6 +320,5 @@
 		tour = null;
 	}
 
-	PQ.startTour = startTour;
 	document.addEventListener("DOMContentLoaded", build);
 })();

@@ -14,13 +14,23 @@ import re
 
 from .config import LOG_DIR
 
-LOG_FILE = LOG_DIR / "pqmon.log"
-LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
-_handler = None
+LOG_FILE = LOG_DIR / "pqmon.log"                  # today's file; older days get a .YYYY-MM-DD suffix
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"   # to_csv's regex expects this layout
+_handler = None                                   # the file handler, kept for flush/lock in read_all/clear_all
 
+
+# ==============================================================================
+# setup and writing
+# ==============================================================================
 
 def setup_logging(retention_days=30):
-    """Daily log file + console. Werkzeug request logs are silenced."""
+    """Daily log file + console. Werkzeug request logs are silenced.
+
+    Called once at start-up. At midnight the handler renames pqmon.log to
+    pqmon.log.YYYY-MM-DD and starts a new file, keeping retention_days old files.
+    That count is fixed here, so a retention change on the Settings page only
+    affects the logs after a restart. Werkzeug (Flask's web server) would otherwise
+    log every request, and the pages poll the Pi all the time."""
     global _handler
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     _handler = logging.handlers.TimedRotatingFileHandler(
@@ -31,14 +41,20 @@ def setup_logging(retention_days=30):
     console.setFormatter(logging.Formatter(LOG_FORMAT))
     root = logging.getLogger()
     root.setLevel(logging.INFO)
-    root.handlers[:] = [_handler, console]
+    root.handlers[:] = [_handler, console]       # replace, not add: no doubled lines
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
 
 def log_event(record):
-    """One power-quality event as a JSON line."""
+    """One power-quality event as a JSON line. Also used for system records such as
+    SYSTEM_TIME_CHANGED and EVENTS_DELETED. default=str writes values JSON can't
+    (e.g. datetimes) as text instead of failing."""
     logging.info(json.dumps(record, default=str))
 
+
+# ==============================================================================
+# reading, export and clearing (web thread)
+# ==============================================================================
 
 def _log_files_oldest_first():
     """Rotated files (pqmon.log.YYYY-MM-DD) then the current one."""
@@ -47,7 +63,8 @@ def _log_files_oldest_first():
 
 
 def read_tail(lines=50, max_bytes=64 * 1024):
-    """Last lines of the current log, reading only the end of the file.
+    """Last lines of the current log, reading only the end of the file
+    (the Settings page shows these and refreshes them).
 
     Doesn't take the handler lock: the handler flushes after every record, and
     holding the lock would stall threads that log while the file is read.
@@ -68,6 +85,7 @@ def read_tail(lines=50, max_bytes=64 * 1024):
 
 def read_all():
     """All log files joined, oldest first (for export)."""
+    # flush under the handler's lock so a line being written right now is complete
     if _handler is not None:
         with _handler.lock:
             _handler.flush()
@@ -76,7 +94,7 @@ def read_all():
         try:
             parts.append(path.read_bytes())
         except FileNotFoundError:
-            pass
+            pass                                  # rotated or cleared since it was listed
     return b"".join(parts)
 
 
@@ -84,6 +102,9 @@ def clear_all():
     """Delete rotated files and truncate the current one in place."""
     for path in LOG_DIR.glob("pqmon.log.*"):
         path.unlink(missing_ok=True)
+    # Truncate rather than delete: the handler keeps pqmon.log open and appends to it,
+    # so after emptying it new lines simply start at the top. The lock stops another
+    # thread writing a line in the middle of this.
     if _handler is not None:
         with _handler.lock:
             _handler.flush()
@@ -91,16 +112,26 @@ def clear_all():
                 pass
 
 
+# ==============================================================================
+# CSV export
+# ==============================================================================
+
 def _csv_safe(value):
-    """Stop log text being treated as a spreadsheet formula."""
+    """Stop log text being treated as a spreadsheet formula.
+    Excel runs a cell starting with = + - @ as a formula; a leading ' makes it text."""
     if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
         return "'" + value
     return value
 
 
 def to_csv(snapshot):
-    """Structured event columns plus every original line."""
-    keys = ["event", "kind", "id", "start", "end", "duration_s", "min_pct", "max_pct", "peak_v"]
+    """Structured event columns plus every original line.
+
+    snapshot is the bytes from read_all(). Each line is split into timestamp, level
+    and message using LOG_FORMAT's layout; if the message is a JSON event (log_event)
+    its fields fill the event columns. Lines that don't match (e.g. traceback lines)
+    keep only raw_line/message. utf-8-sig adds a BOM so Excel reads the file as UTF-8."""
+    keys = ["event", "kind", "id", "start", "end", "duration_s", "min_pct", "max_pct", "worst_v", "thd_pct"]
     fields = ["log_timestamp", "level", *keys, "message", "raw_line"]
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")

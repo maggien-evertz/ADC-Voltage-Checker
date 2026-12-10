@@ -8,6 +8,10 @@
 	<link rel="stylesheet" href="/static/css/app.css">
 </head>
 <body>
+	<!-- Dashboard (/). Everything with an id below is filled by js/live.js from /api/live,
+	     /api/scope, /api/trend and /api/events. The Help button is added by js/help.js. -->
+
+	<!-- header: site name, page links, status pills, Pi clock (common.js), wall display link -->
 	<header class="topbar">
 		<span class="brand" id="site-name">AC Power Quality Monitor</span>
 		<nav class="nav">
@@ -23,6 +27,7 @@
 	</header>
 
 	<main class="page">
+		<!-- reading tiles: Line-Neutral status with % of nominal bar, then frequency, N-G, L-G, THD -->
 		<section class="tiles">
 			<div class="tile status-tile NODATA" id="status-tile">
 				<div class="label">Line-Neutral Voltage</div>
@@ -42,8 +47,10 @@
 			<div class="tile"><div class="label">Frequency</div><div class="value" id="v-freq">--</div><div class="sub">average of the last 10 cycles</div></div>
 			<div class="tile"><div class="label">Neutral-Ground</div><div class="value" id="v-ng">--</div><div class="sub">CH1 · normally a few volts</div></div>
 			<div class="tile"><div class="label">Line-Ground</div><div class="value" id="v-lg">--</div><div class="sub">CH0</div></div>
+			<div class="tile"><div class="label">THD</div><div class="value" id="v-thd">--</div><div class="sub">harmonic distortion · normally under 5%</div></div>
 		</section>
 
+		<!-- live waveform chart and recent events list -->
 		<section class="row wide-left">
 			<div class="card">
 				<h2>Live Waveform <span class="sub">3 cycles, starting at a rising zero crossing</span>
@@ -61,6 +68,7 @@
 			</div>
 		</section>
 
+		<!-- 10-minute RMS and frequency trends -->
 		<section class="row">
 			<div class="card">
 				<h2>RMS Voltage <span class="sub">last 10 minutes · min/max per 50 ms</span></h2>
@@ -72,12 +80,14 @@
 			</div>
 		</section>
 
+		<!-- event counts since midnight -->
 		<section class="card">
 			<h2>Today's Events <span class="sub">since midnight (Pi time)</span></h2>
 			<div class="counts" id="counts"></div>
 		</section>
 	</main>
 
+	<!-- scripts, in order: chart library, shared helpers, help, chart helpers, live view, then start it -->
 	<script src="/static/vendor/uPlot.iife.min.js"></script>
 	<script src="/static/js/common.js"></script>
 	<script src="/static/js/help.js"></script>

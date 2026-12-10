@@ -1,13 +1,23 @@
-/* Chart helpers built on uPlot (static/vendor/uPlot.iife.min.js). */
+/* Chart helpers built on uPlot (static/vendor/uPlot.iife.min.js).
+   uPlot draws on a <canvas>, so everything here works in canvas pixels. Pages call
+   PQ.chart() to make a chart, then u.setData([x, y1, y2, ...]) to update it.
+   Used by live.js (Dashboard, Wall) and playback.js. Not loaded on the Settings page. */
 "use strict";
 
 (function () {
 	const PQ = window.PQ;
+	/** Read a colour variable from app.css (:root), e.g. css("--sag"). */
 	const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
+	/** Common axis look (colours from app.css, Barlow font); extra overrides any part. */
 	function axis(extra = {}) {
 		return { stroke: css("--muted"), grid: { stroke: css("--grid"), width: 1 }, ticks: { stroke: css("--grid") }, font: "12px Barlow, sans-serif", ...extra };
 	}
+
+	// ------------------------------------------------------------ plugins
+	// uPlot plugins hook into its drawing. Each takes a function, not a fixed list, and
+	// calls it on every redraw, so lines follow the latest settings (limits, playhead).
+	// Canvas pixels are screen pixels × devicePixelRatio, hence the multiplications.
 
 	/** Draw horizontal reference lines: [{y, color, dash, label}] (y in data units). */
 	function hlinesPlugin(getLines) {
@@ -66,7 +76,8 @@
 		};
 	}
 
-	/** Keep the chart sized to its container. */
+	// ------------------------------------------------------------ chart
+	/** Keep the chart sized to its container (the .chart div; its height comes from app.css). */
 	function autosize(u, el) {
 		const fit = () => {
 			const w = Math.max(100, el.clientWidth);
@@ -79,8 +90,11 @@
 
 	/**
 	 * Create a line chart.
-	 * opts: series [{label, color, width, fill, dash}], time (x is epoch s, shown in Pi time),
+	 * opts: series [{label, color, width, dash}], time (x is epoch s, shown in Pi time),
 	 *       xLabel, yLabel, yRange [min,max] or fn, hlines(), vlines(), bands [[upperIdx, lowerIdx]], onClick(xValue)
+	 * Returns the uPlot object. Data is [xValues, series1Values, series2Values, ...].
+	 * A band fills between two series (used for the RMS min/max envelope).
+	 * For time charts, pass x through PQ.toChartTime() first (see the bottom of this file).
 	 */
 	PQ.chart = function (el, opts) {
 		const plugins = [];
@@ -89,27 +103,29 @@
 		const u = new uPlot({
 			width: el.clientWidth || 600,
 			height: el.clientHeight || 200,
-			legend: { show: false },
+			legend: { show: false },          // the pages draw their own legends in HTML
+			// no drag-to-zoom; no dots at the cursor
 			cursor: { drag: { x: false, y: false }, points: { show: false } },
 			scales: {
-				x: { time: !!opts.time, range: opts.xRange },
+				x: { time: !!opts.time },
 				// range functions get the data min/max (auto on); a fixed [min, max] doesn't need it
 				y: { auto: !Array.isArray(opts.yRange), range: opts.yRange },
 			},
 			// uPlot formats time axes in UTC; x values are shifted to Pi local time below
 			tzDate: (ts) => uPlot.tzDate(new Date(ts * 1e3), "Etc/UTC"),
 			axes: [
-				axis({ label: opts.xLabel, labelSize: opts.xLabel ? 18 : 0, values: opts.xValues }),
+				axis({ label: opts.xLabel, labelSize: opts.xLabel ? 18 : 0 }),
 				axis({ label: opts.yLabel, labelSize: opts.yLabel ? 18 : 0, size: 56 }),
 			],
 			series: [{}, ...opts.series.map((s) => ({
-				label: s.label, stroke: s.color, width: s.width || 1.5, fill: s.fill, dash: s.dash,
-				spanGaps: false, points: { show: false },
+				label: s.label, stroke: s.color, width: s.width || 1.5, dash: s.dash,
+				spanGaps: false, points: { show: false },   // null values leave a gap instead of a joining line
 			}))],
-			bands: (opts.bands || []).map(([a, b]) => ({ series: [a, b], fill: opts.bandFill || "rgba(33,177,243,0.18)" })),
+			bands: (opts.bands || []).map(([a, b]) => ({ series: [a, b], fill: "rgba(33,177,243,0.18)" })),
 			plugins,
-		}, opts.data || [[], ...opts.series.map(() => [])], el);
+		}, [[], ...opts.series.map(() => [])], el);
 		autosize(u, el);
+		// u.over is uPlot's transparent layer over the plot area; turn the click position into an x value
 		if (opts.onClick) {
 			u.over.addEventListener("click", (e) => {
 				const rect = u.over.getBoundingClientRect();
@@ -120,9 +136,35 @@
 		return u;
 	};
 
+	// ------------------------------------------------------------ time axis offset
+	// uPlot is told (tzDate above) to label time axes in UTC. Adding the Pi's UTC offset
+	// (PQ.tzOffset) to every x value makes those UTC labels read as the Pi's local time,
+	// whatever timezone the browser is in. So: toChartTime() on data going into a chart,
+	// fromChartTime() on an x value coming out of one (e.g. a click), before using it
+	// with the API, which always works in real epoch seconds.
 	/** Shift epoch seconds so uPlot's UTC formatting shows the Pi's local time. */
 	PQ.toChartTime = (t) => t + PQ.tzOffset;
 	PQ.fromChartTime = (t) => t - PQ.tzOffset;
 
-	PQ.color = css;
+	PQ.color = css;                     // pages use PQ.color("--sag") etc. for series colours
+
+	// ------------------------------------------------------------ shared chart pieces
+	// Used by both the Dashboard/Wall (live.js) and Playback (playback.js), so the
+	// waveform charts look the same everywhere.
+
+	/** The three waveform series: L-N (solid), L-G (dashed), N-G. */
+	PQ.waveSeries = () => [
+		{ label: "L-N", color: css("--series-ln"), width: 2 },
+		{ label: "L-G", color: css("--series-lg"), width: 1, dash: [5, 4] },
+		{ label: "N-G", color: css("--series-ng"), width: 1 },
+	];
+
+	/** Red dashed lines at ± the spike limit (spike_pct of the nominal peak) for hlines. */
+	PQ.spikeLines = (cfg) => {
+		const y = (cfg.spike_pct / 100) * cfg.nominal_v * Math.SQRT2;
+		return [{ y, color: css("--spike"), label: "Spike" }, { y: -y, color: css("--spike") }];
+	};
+
+	/** Frequency y-range: the data, but always at least nominal ± 0.1 Hz. */
+	PQ.freqRange = (cfg, min, max) => [Math.min(min ?? cfg.nominal_hz, cfg.nominal_hz - 0.1), Math.max(max ?? cfg.nominal_hz, cfg.nominal_hz + 0.1)];
 })();
