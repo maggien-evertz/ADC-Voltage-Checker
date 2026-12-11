@@ -16,6 +16,28 @@
 		.readout b { font-size: 1.25rem; color: #fff; font-variant-numeric: tabular-nums; }
 		.btn.play { min-width: 90px; justify-content: center; }
 		.empty { color: var(--faint); padding: 2rem; text-align: center; }
+
+		/* calendar popup: 7 columns (Sun..Sat); .ev = had events (dots below the number),
+		   .sel = the day shown, .today = outlined, .out = another month, future days disabled */
+		.cal { position: absolute; z-index: 40; width: 300px; background: #1b1b1b; border: 2px solid var(--border); border-radius: 8px; padding: 0.6rem; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.6); }
+		.cal-head, .cal-foot { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+		.cal-head b { color: var(--text-strong); }
+		.cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px; margin: 0.5rem 0; }
+		.cal-grid .dow { text-align: center; font-size: 0.75rem; color: var(--faint); padding-bottom: 2px; }
+		.cal-day { height: 38px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; background: #222; border: 1px solid transparent; border-radius: 5px; color: var(--text); font: inherit; cursor: pointer; padding: 0; }
+		.cal-day:hover:not(:disabled) { border-color: var(--muted); }
+		.cal-day.out { color: var(--faint); background: #191919; }
+		.cal-day.today { border-color: var(--accent); }
+		.cal-day.sel { background: var(--accent); color: #000; font-weight: 700; }
+		.cal-day.ev { background: #2c2c2c; font-weight: 600; }
+		.cal-day.ev.sel { background: var(--accent); }
+		.cal-day:disabled { opacity: 0.35; cursor: default; }
+		.cal-dots { display: flex; gap: 2px; height: 6px; }
+		.cal-dots i { width: 6px; height: 6px; border-radius: 50%; }
+
+		/* timeline hover box over an event line */
+		.tl-tip { position: absolute; z-index: 5; pointer-events: none; background: #1b1b1b; border: 1px solid var(--border); border-radius: 6px; padding: 0.3rem 0.55rem; font-size: 0.85rem; white-space: nowrap; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5); }
+		.tl-tip .hint { display: block; font-size: 0.75rem; }
 	</style>
 </head>
 <body>
@@ -40,11 +62,14 @@
 	<main class="page">
 		<!-- day timeline -->
 		<section class="card">
-			<h2>Timeline <span class="sub">L-N RMS min/max per minute · click to play that moment from the continuous recording</span>
+			<h2>Timeline <span class="sub">L-N RMS min/max per minute · hover an event line and click to play it, click anywhere to play that moment, drag to zoom in</span>
 				<span class="right">
-					<button class="btn sm" id="day-prev">◀</button>
-					<input type="date" id="day">
-					<button class="btn sm" id="day-next">▶</button>
+					<button class="btn sm" id="day-zoom-out" title="Zoom back out to the whole day (or double-click the timeline)" hidden>Whole day</button>
+					<button class="btn sm" id="day-prev" title="Previous day">◀</button>
+					<!-- the chosen day (YYYY-MM-DD); the button shows it and opens the calendar -->
+					<input type="hidden" id="day">
+					<button class="btn sm cal-btn" data-cal title="Pick a day; days with events are marked">📅 <span class="day-label">--</span></button>
+					<button class="btn sm" id="day-next" title="Next day">▶</button>
 					<button class="btn sm" id="day-today">Today</button>
 				</span></h2>
 			<div class="chart short" id="day-chart"></div>
@@ -105,6 +130,7 @@
 		<section class="card">
 			<h2>Events <span class="sub" id="ev-sub"></span>
 				<span class="right">
+					<button class="btn sm cal-btn" data-cal title="Show the events of another day; days with events are marked">📅 <span class="day-label">--</span></button>
 					<select id="ev-kind">
 						<option value="">All types</option>
 						<option value="SAG">Sags</option><option value="SWELL">Swells</option>
@@ -125,6 +151,18 @@
 				download the event's worst cycle as one 1024-point waveform file, ready to load in Virtual Panels.</p>
 		</section>
 	</main>
+
+	<!-- calendar popup (playback.js): opened by any [data-cal] button, placed under it.
+	     Days with events get coloured dots, one per event type. -->
+	<div class="cal" id="cal" hidden>
+		<div class="cal-head">
+			<button class="btn sm" id="cal-prev" title="Previous month">◀</button>
+			<b id="cal-month"></b>
+			<button class="btn sm" id="cal-next" title="Next month">▶</button>
+		</div>
+		<div class="cal-grid" id="cal-grid"></div>
+		<div class="cal-foot"><span class="hint" id="cal-note"></span><button class="btn sm" id="cal-today">Today</button></div>
+	</div>
 
 	<!-- scripts: chart library, shared helpers, help, chart helpers, then this page (starts itself) -->
 	<script src="/static/vendor/uPlot.iife.min.js"></script>

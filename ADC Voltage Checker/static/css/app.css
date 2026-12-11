@@ -182,6 +182,10 @@ dialog h3 { margin-top: 0; }
 .toast.ok { background: #14532d; color: #dcfce7; border: 1px solid #22c55e; }
 .toast.err { background: #7f1d1d; color: #fee2e2; border: 1px solid #ef4444; }
 
+/* bar under the header when the Pi's clock is wrong (PQ.noteClock in common.js) */
+.clock-warn { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; padding: 0.45rem 1rem; background: #7f1d1d; color: #fee2e2; border-bottom: 1px solid #ef4444; font-weight: 600; }
+.clock-warn .text { flex: 1; min-width: 300px; }
+
 /* ---------------------------------------------------------------- help panel and walkthrough (js/help.js) */
 .help-btn .help-q { display: inline-grid; place-items: center; width: 1.2rem; height: 1.2rem; border-radius: 50%; background: var(--accent); color: #0d0d0d; font-weight: 700; font-size: 0.85rem; }
 /* the panel slides in on the right over a dark shade; z-index keeps them above the page */

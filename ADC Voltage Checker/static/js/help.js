@@ -35,7 +35,7 @@
 			{ el: "#help-btn", title: "Help", text: "Open this any time for the event criteria, the live thresholds and this walkthrough." },
 		],
 		playback: [
-			{ el: "#day-chart", card: ".card", title: "Timeline", text: "One day of Line-Neutral RMS (min/max per minute) with events marked. Use the arrows or the date box to change day. <b>Click anywhere</b> to play that moment from the continuous recording." },
+			{ el: "#day-chart", card: ".card", title: "Timeline", text: "One day of Line-Neutral RMS (min/max per minute) with events marked. Use the arrows or the 📅 date button to change day; in the calendar, days with events have a coloured dot for each event type. <b>Hover an event line</b> to see what it was and click to play that event; <b>click anywhere else</b> to play that moment from the continuous recording (the shaded strip is what the player has loaded). <b>Drag across it</b> to zoom in on part of the day; double-click or <b>Whole day</b> zooms back out. Today's timeline updates by itself every 30 s." },
 			{ el: "#player", title: "Player", text: "Plays the selected event or moment. Events play from the full-rate clip (about 8000 samples/s, 2 s before and after the event); timeline moments play from the continuous recording (about 600 samples/s)." },
 			{ el: ".player-controls", title: "Controls", text: "Play/pause, step one cycle back or forward (← / → keys), choose the speed and drag the scrub bar. Slow speeds like 0.05× let you watch the waveform change cycle by cycle." },
 			{ el: ".readouts", title: "Readouts", text: "The values at the playhead: RMS of the cycle, % of nominal, frequency and the instantaneous voltage." },

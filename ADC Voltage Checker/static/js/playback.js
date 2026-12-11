@@ -18,11 +18,18 @@
 	let player = null;                  // loaded data, see show() (null = nothing loaded)
 	let playhead = 0;                   // current position, epoch seconds
 	let playing = false;
+	let hoverEvent = null;              // event line under the mouse on the timeline (null = none)
+	let day = null;                     // the day on the timeline: { date, t0, t1, buckets } (whole day, 1-min buckets)
+	let zoom = null;                    // zoomed-in part of the timeline [t0, t1] epoch s, or null = whole day
 
 	// ============================================================== day timeline
 	// One day of L-N RMS (min/max per minute) from /api/day, with a coloured line at
-	// each event and a white dashed line at the playhead. Clicking loads 2 minutes of
-	// the continuous recording, starting 10 s before the click, with the playhead at the click.
+	// each event, a shaded span over what the player has loaded and a white line at the
+	// playhead. Clicking inside the loaded span just moves the playhead there; clicking
+	// elsewhere loads the 2-minute block containing the click (see blockAt), with the
+	// playhead at the click. Dragging across it zooms in (setZoom); double-click or the
+	// Whole day button zooms back out. While it shows the Pi's today it refreshes itself
+	// every 30 s (see the poll at the bottom), so new recording appears as it is made.
 	const dayChart = PQ.chart($("day-chart"), {
 		time: true, yLabel: "V RMS",
 		series: [{ label: "Max", color: PQ.color("--series-ln"), width: 1 }, { label: "Min", color: PQ.color("--series-ln"), width: 1 }],
@@ -33,14 +40,70 @@
 			{ y: cfg.nominal_v * cfg.sag_pct / 100, color: PQ.color("--sag") },
 		],
 		vlines: () => [
-			...dayEvents.map((e) => ({ x: PQ.toChartTime(e.t_start), color: kindColor(e.kind), width: 2 })),
-			...(player ? [{ x: PQ.toChartTime(playhead), color: "#fff", width: 1, dash: [3, 3] }] : []),
+			...dayEvents.filter((e) => e !== hoverEvent).map((e) => ({ x: PQ.toChartTime(e.t_start), color: kindColor(e.kind), width: 2 })),
+			// the event under the mouse: drawn last (on top), wide, with a white halo
+			...(hoverEvent ? [
+				{ x: PQ.toChartTime(hoverEvent.t_start), color: "rgba(255,255,255,0.55)", width: 9 },
+				{ x: PQ.toChartTime(hoverEvent.t_start), color: kindColor(hoverEvent.kind), width: 4 },
+			] : []),
+			...(player ? [
+				{ x: PQ.toChartTime(player.start), x2: PQ.toChartTime(player.end), fill: "rgba(255,255,255,0.15)" },
+				{ x: PQ.toChartTime(playhead), color: "#fff", width: 2 },
+			] : []),
 		],
 		onClick: (x) => {
 			const t = PQ.fromChartTime(x);
-			loadRange(t - 10, t - 10 + RANGE_SECONDS, t);
+			if (hoverEvent) loadEvent(hoverEvent.id);      // on an event line: play that event
+			else if (player && t >= player.start && t <= player.end) seek(t);
+			else loadRange(...blockAt(t), t);
 		},
+		onZoom: (a, b) => setZoom(PQ.fromChartTime(a), PQ.fromChartTime(b)),
 	});
+	dayChart.over.addEventListener("dblclick", () => setZoom(null));
+	$("day-zoom-out").onclick = () => setZoom(null);
+
+	// Hovering near an event line (within HOVER_PX screen pixels) highlights it and shows a
+	// box with its type, time, worst value and length; clicking then plays that event.
+	// With several events that close together (one pixel is about a minute), the nearest
+	// one is picked and the box says how many others are there (the table lists them all).
+	const HOVER_PX = 6;
+	const tip = document.createElement("div");
+	tip.className = "tl-tip";
+	tip.hidden = true;
+	$("day-chart").appendChild(tip);
+	dayChart.over.addEventListener("mousemove", (e) => {
+		const over = dayChart.over.getBoundingClientRect();
+		const px = e.clientX - over.left;
+		let best = null, bestDist = HOVER_PX + 1, nearby = 0;
+		for (const ev of dayEvents) {
+			const dist = Math.abs(dayChart.valToPos(PQ.toChartTime(ev.t_start), "x") - px);
+			if (dist <= HOVER_PX) nearby++;
+			if (dist < bestDist) { best = ev; bestDist = dist; }
+		}
+		if (best !== hoverEvent) { hoverEvent = best; dayChart.redraw(false); }
+		if (!best) { tip.hidden = true; return; }
+		tip.innerHTML = `<span class="tag ${best.kind}">${PQ.esc(PQ.KIND_LABEL[best.kind] || best.kind)}</span>
+			${PQ.fmtTime(best.t_start)} · ${PQ.esc(PQ.worst(best))} · ${PQ.fmtDuration(best.duration_s)}
+			<span class="hint">Click to play this event${nearby > 1 ? ` · ${nearby - 1} more at about this time (see the Events table)` : ""}</span>`;
+		tip.hidden = false;
+		// place it beside the mouse, flipped to the left near the right edge
+		const box = $("day-chart").getBoundingClientRect();
+		const x = e.clientX - box.left, y = e.clientY - box.top;
+		tip.style.left = `${x + 14 + tip.offsetWidth > box.width ? x - 14 - tip.offsetWidth : x + 14}px`;
+		tip.style.top = `${Math.max(0, y - tip.offsetHeight - 8)}px`;
+	});
+	dayChart.over.addEventListener("mouseleave", () => {
+		tip.hidden = true;
+		if (hoverEvent) { hoverEvent = null; dayChart.redraw(false); }
+	});
+
+	/** The 2-minute block [t0, t1] of the recording that contains t. Blocks start on whole
+	    2-minute boundaries, so nearby clicks open the same block and the playback bar
+	    shows where the click is within it. */
+	function blockAt(t) {
+		const t0 = Math.floor(t / RANGE_SECONDS) * RANGE_SECONDS;
+		return [t0, t0 + RANGE_SECONDS];
+	}
 
 	/** Event type -> its colour from app.css. */
 	function kindColor(kind) { return PQ.color(PQ.KIND_COLOR[kind] || "--muted"); }
@@ -48,21 +111,78 @@
 	/** Load one day ("YYYY-MM-DD", Pi local date) into the timeline and the event table.
 	    /api/day returns per-minute buckets [t, rms_min, rms_max, freq_avg, ng_max] and the
 	    day's events. The x axis is pinned to midnight-to-midnight so a partly recorded
-	    day still shows the whole day. */
-	async function loadDay(date) {
-		$("day").value = date;
-		$("day-msg").textContent = "Loading...";
+	    day still shows the whole day.
+	    refresh = true: the 30 s live update of the same day. Nothing is reset (zoom, the
+	    hovered event, the player), no "Loading..." is shown, and the event table is only
+	    rebuilt if the events changed. */
+	async function loadDay(date, refresh = false) {
+		if (!refresh) {
+			$("day").value = date;
+			for (const el of document.querySelectorAll(".day-label")) el.textContent = fmtDay(date);
+			$("day-msg").textContent = "Loading...";
+		}
 		try {
 			const data = await PQ.api(`/api/day?date=${date}`, { timeout: 30000 });
+			if ($("day").value !== date) return;              // the user picked another day meanwhile
+			const signature = (list) => JSON.stringify(list.map((e) => [e.id, e.t_end, e.kind, e.keep]));
+			const before = signature(dayEvents);
 			dayEvents = data.events;
-			const b = data.buckets;
-			dayChart.setData([b.map((r) => PQ.toChartTime(r[0])), b.map((r) => r[2]), b.map((r) => r[1])], false);
-			dayChart.setScale("x", { min: PQ.toChartTime(data.t0), max: PQ.toChartTime(data.t1) });
-			$("day-msg").textContent = b.length ? `${(b.length / 60).toFixed(1)} h recorded this day · ${dayEvents.length} events`
-				: "No continuous recording for this day (older than the retention period, or the monitor wasn't running).";
-			renderEvents();
+			hoverEvent = refresh ? dayEvents.find((e) => e.id === hoverEvent?.id) || null : null;
+			day = { date, t0: data.t0, t1: data.t1, buckets: data.buckets };
+			if (!refresh) zoom = null;
+			await drawTimeline();
+			if (!refresh || before !== signature(dayEvents)) renderEvents();
 		} catch (err) {
-			$("day-msg").textContent = "Could not load the day: " + err.message;
+			if (!err.wake) $("day-msg").textContent = "Could not load the day: " + err.message;
+		}
+	}
+
+	/** Draw the timeline for `day` and `zoom`. The whole day uses the 1-minute buckets
+	    already loaded; a zoomed-in view asks /api/day for just that span with smaller
+	    buckets (about 720 across it, at least 1 s), so zooming in shows real detail. */
+	async function drawTimeline() {
+		let buckets = day.buckets, size = 60;
+		if (zoom) {
+			size = Math.max(1, Math.round((zoom[1] - zoom[0]) / 720));
+			if (size < 60) {
+				const d = await PQ.api(`/api/day?date=${day.date}&from=${zoom[0]}&to=${zoom[1]}&bucket=${size}`, { timeout: 30000 });
+				buckets = d.buckets;
+			} else size = 60;
+		}
+		// times with no recording have no bucket: put a null row in each gap so the
+		// chart leaves it empty instead of drawing a straight line across it
+		const x = [], hi = [], lo = [];
+		buckets.forEach((r, i) => {
+			if (i && r[0] - buckets[i - 1][0] > 1.5 * size) { x.push(PQ.toChartTime(buckets[i - 1][0] + size)); hi.push(null); lo.push(null); }
+			x.push(PQ.toChartTime(r[0])); hi.push(r[2]); lo.push(r[1]);
+		});
+		dayChart.setData([x, hi, lo], false);
+		const [a, b] = zoom || [day.t0, day.t1];
+		dayChart.setScale("x", { min: PQ.toChartTime(a), max: PQ.toChartTime(b) });
+		$("day-zoom-out").hidden = !zoom;
+		const recorded = day.buckets.length
+			? `${(day.buckets.length / 60).toFixed(1)} h recorded this day · ${dayEvents.length} events`
+			: "Nothing recorded on this day (older than the retention period, or the monitor wasn't running).";
+		const live = day.date === PQ.fmtDate(PQ.piNow()) ? " · updates live" : "";
+		$("day-msg").textContent = recorded + live + (zoom
+			? ` · showing ${PQ.fmtTime(a)}–${PQ.fmtTime(b)}${size < 60 ? ` in ${size} s steps` : ""} (double-click or Whole day to zoom out)`
+			: " · drag across the timeline to zoom in");
+	}
+
+	/** Zoom the timeline to [a, b] (epoch s; kept within the day, at least 1 minute wide),
+	    or back to the whole day with null. */
+	async function setZoom(a, b) {
+		if (!day) return;
+		if (a == null) zoom = null;
+		else {
+			if (b - a < 60) { const mid = (a + b) / 2; a = mid - 30; b = mid + 30; }
+			zoom = [Math.max(day.t0, a), Math.min(day.t1, b)];
+		}
+		hoverEvent = null;
+		try {
+			await drawTimeline();
+		} catch (err) {
+			$("day-msg").textContent = "Could not load that part of the day: " + err.message;
 		}
 	}
 
@@ -74,8 +194,99 @@
 	}
 	$("day-prev").onclick = () => shiftDay(-1);
 	$("day-next").onclick = () => shiftDay(1);
-	$("day-today").onclick = () => loadDay(PQ.fmtDate(Date.now() / 1000));
-	$("day").onchange = () => $("day").value && loadDay($("day").value);
+	$("day-today").onclick = () => loadDay(PQ.fmtDate(PQ.piNow()));
+
+	/** "2026-12-10" -> "Thu, Dec 10, 2026" (in the browser's language). Noon UTC + timeZone
+	    UTC so the browser's own timezone can never move it to another date. */
+	function fmtDay(iso) {
+		return new Date(iso + "T12:00:00Z").toLocaleDateString(undefined,
+			{ weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+	}
+
+	// ============================================================== calendar
+	// Popup month calendar opened by the 📅 buttons (Timeline and Events headers). Each
+	// day that had events shows one coloured dot per event type, from /api/event-days.
+	// Picking a day loads it into the timeline and the event table (loadDay).
+	// Future days are disabled. Escape or a click outside closes it.
+	let calMonth = "";        // month shown, "YYYY-MM"
+	let calOpener = null;     // the button that opened it (clicking it again closes)
+	let calRequest = 0;       // ignores a slow month reply after the user has moved on
+
+	function openCal(btn) {
+		if (!$("cal").hidden && calOpener === btn) return closeCal();
+		calOpener = btn;
+		calMonth = $("day").value.slice(0, 7);
+		const r = btn.getBoundingClientRect();
+		$("cal").style.top = `${r.bottom + window.scrollY + 4}px`;
+		$("cal").style.left = `${Math.max(4, Math.min(r.left, document.documentElement.clientWidth - 308)) + window.scrollX}px`;
+		$("cal").hidden = false;
+		renderCal();
+	}
+	function closeCal() { $("cal").hidden = true; calOpener = null; }
+
+	/** Draw calMonth: 6 rows of 7 days starting on the Sunday on/before the 1st. The grid is
+	    drawn straight away without dots, then again once the month's event counts arrive. */
+	async function renderCal() {
+		const [y, m] = calMonth.split("-").map(Number);
+		const request = ++calRequest;
+		$("cal-month").textContent = new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString(undefined, { month: "long", year: "numeric", timeZone: "UTC" });
+		const today = PQ.fmtDate(PQ.piNow());
+		$("cal-next").disabled = calMonth >= today.slice(0, 7);
+		const draw = (days) => {
+			const start = new Date(Date.UTC(y, m - 1, 1));
+			start.setUTCDate(1 - start.getUTCDay());
+			let html = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].map((d) => `<span class="dow">${d}</span>`).join("");
+			for (let i = 0; i < 42; i++) {
+				const d = new Date(start);
+				d.setUTCDate(start.getUTCDate() + i);
+				const iso = d.toISOString().slice(0, 10);
+				const counts = days?.[iso];
+				const kinds = counts ? PQ.KIND_ORDER.filter((k) => counts[k]) : [];
+				const total = kinds.reduce((n, k) => n + counts[k], 0);
+				const cls = ["cal-day", d.getUTCMonth() !== m - 1 && "out", iso === today && "today",
+					iso === $("day").value && "sel", total && "ev"].filter(Boolean).join(" ");
+				const tip = total ? `${total} event${total > 1 ? "s" : ""}: ` + kinds.map((k) => `${counts[k]} ${PQ.KIND_LABEL[k]}`).join(", ") : "No events";
+				html += `<button class="${cls}" data-date="${iso}" title="${PQ.esc(tip)}" ${iso > today ? "disabled" : ""}>
+					<span>${d.getUTCDate()}</span>
+					<span class="cal-dots">${kinds.map((k) => `<i style="background: var(${PQ.KIND_COLOR[k]})"></i>`).join("")}</span>
+				</button>`;
+			}
+			$("cal-grid").innerHTML = html;
+		};
+		draw(null);
+		$("cal-note").textContent = "Loading...";
+		try {
+			const data = await PQ.api(`/api/event-days?month=${calMonth}`);
+			if (request !== calRequest) return;
+			draw(data.days);
+			const n = Object.keys(data.days).length;
+			$("cal-note").textContent = n ? `${n} day${n > 1 ? "s" : ""} with events` : "No events this month";
+		} catch (err) {
+			if (request === calRequest) $("cal-note").textContent = "Could not load events";
+		}
+	}
+
+	/** Move the calendar by whole months. */
+	function shiftMonth(months) {
+		const [y, m] = calMonth.split("-").map(Number);
+		const d = new Date(Date.UTC(y, m - 1 + months, 1));
+		calMonth = d.toISOString().slice(0, 7);
+		renderCal();
+	}
+	for (const btn of document.querySelectorAll("[data-cal]")) btn.onclick = () => openCal(btn);
+	$("cal-prev").onclick = () => shiftMonth(-1);
+	$("cal-next").onclick = () => shiftMonth(1);
+	$("cal-today").onclick = () => { closeCal(); loadDay(PQ.fmtDate(PQ.piNow())); };
+	$("cal-grid").addEventListener("click", (e) => {
+		const day = e.target.closest(".cal-day");
+		if (!day || day.disabled) return;
+		closeCal();
+		loadDay(day.dataset.date);
+	});
+	document.addEventListener("mousedown", (e) => {
+		if (!$("cal").hidden && !e.target.closest("#cal, [data-cal]")) closeCal();
+	});
+	document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("cal").hidden) closeCal(); });
 
 	// ============================================================== event table
 	/** Fill the Events table from dayEvents (no request), applying the type and "Kept only"
@@ -438,16 +649,28 @@
 			$("day-msg").textContent = "Cannot reach the Pi: " + err.message;
 		}
 		const params = new URLSearchParams(location.search);
-		const today = PQ.fmtDate(Date.now() / 1000);
+		const today = PQ.fmtDate(PQ.piNow());           // the Pi's date (its clock was measured by /api/live above)
 		if (params.get("event")) {
 			await loadDay(today);
 			loadEvent(params.get("event"));
 		} else if (params.get("t")) {
 			const t = Number(params.get("t"));
 			await loadDay(PQ.fmtDate(t));
-			loadRange(t - 10, t - 10 + RANGE_SECONDS, t);
+			loadRange(...blockAt(t), t);
 		} else {
 			loadDay(today);
 		}
+		// Live timeline: every 30 s re-measure the Pi's clock and, if the timeline shows the
+		// Pi's today, refresh it (new recording and events appear without reloading the
+		// page). At midnight (Pi time) it moves on to the new day by itself.
+		let lastToday = today;
+		setTimeout(() => PQ.poll(async () => {
+			const live = await PQ.api("/api/live");
+			cfg = live.settings;
+			const now = PQ.fmtDate(PQ.piNow());
+			if (day?.date === lastToday && now !== lastToday) loadDay(now);
+			else if (day?.date === now) await loadDay(now, true);
+			lastToday = now;
+		}, 30000), 30000);
 	})();
 })();

@@ -40,7 +40,7 @@ is untouched; don't run both at once (they share the SPI bus and GPIOs).
 |---|---|
 | `/` Dashboard | live status, waveform, 10-minute RMS/frequency trends, recent events |
 | `/wall` Wall display | full-screen view for a dedicated monitor (button on the dashboard opens it in a new tab; **F** = fullscreen). "Display Options" chooses the panels. |
-| `/playback` Playback | day timeline, event list, player (play/pause/scrub/speed), CSV and Asterion export, "Keep" flag |
+| `/playback` Playback | day timeline (updates live for today; drag to zoom in; hover an event line to see it, click to play it), calendar with days that had events marked, event list, player (play/pause/scrub/speed), CSV and Asterion export, "Keep" flag |
 | `/settings` Settings | calibration, nominal voltage and event limits, retention, Pi date/time and NTP, system status, log |
 
 Every page except the wall display has a **Help** button (top right). It explains
@@ -78,6 +78,37 @@ of the current page (←/→ or Next/Back, Esc to stop).
 
 Anything older than 30 days is deleted hourly, except events marked **Keep** (and
 their clips). If free space drops below 2 GB the oldest recording goes first.
+
+### The Pi's clock
+
+Everything is stamped with the Pi's clock, and Playback files it under that date.
+Without internet the Pi can't sync its clock, and a Pi 5 with no RTC battery
+starts up with an old time after being powered off. If the Pi's clock is more
+than 2 minutes away from the computer viewing the pages, every page shows a red
+bar with a button that sets the Pi to that computer's time (the same as
+**Settings -> Set manually**). Recording made while the clock was wrong keeps the
+time it was stamped with. A Raspberry Pi RTC battery (or internet access for NTP)
+keeps the clock right across restarts.
+
+### Repairing the database
+
+If part of `pqmon.db` gets damaged (usually from power being cut while it was
+writing, or a failing SD card/drive), the pages show a **Storage error** pill saying
+so. Recording carries on and the readable parts still show, but the timeline has
+holes. To repair it, stop the monitor (Ctrl+C), then on the Pi:
+
+```bash
+sudo apt install sqlite3                     # once
+cd /home/pi/Scripts/data
+sqlite3 pqmon.db "PRAGMA quick_check;"       # "ok" means there's nothing to repair
+for f in pqmon.db pqmon.db-wal pqmon.db-shm; do [ -e $f ] && mv $f damaged-$f; done
+sqlite3 damaged-pqmon.db ".recover" | sqlite3 pqmon.db
+sqlite3 pqmon.db "PRAGMA quick_check;"       # should now say "ok"
+```
+
+and start the monitor again. `.recover` copies everything that can still be read
+into a new `pqmon.db`; delete the `damaged-*` files once it looks right. To start
+over with an empty database instead, just move `pqmon.db*` away.
 
 ## Asterion export
 

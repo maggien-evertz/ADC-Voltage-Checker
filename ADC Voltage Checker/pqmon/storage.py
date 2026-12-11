@@ -114,6 +114,7 @@ class Storage:
         self._stats_cache = (0.0, None)             # (monotonic time, database counts), see stats()
         self.dropped = 0                            # items lost because the queue was full
         self.error = None                           # last write/commit error, shown on the pages
+        self.damaged = None                         # set if the database file is found damaged (see note_damage)
         self._stop = threading.Event()
         self._thread = None
         DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -174,6 +175,16 @@ class Storage:
         """Storage thread: write queued items, commit every second, retention every hour.
         The first retention pass runs 60 s after start, then hourly."""
         conn = self._connect()
+        # quick check of the whole file at start-up (a few seconds; items queue meanwhile)
+        try:
+            result = conn.execute("PRAGMA quick_check(1)").fetchone()[0]
+            if result != "ok":
+                self.note_damage(result)
+        except sqlite3.DatabaseError as exc:
+            try:
+                self.note_damage(exc)
+            except sqlite3.DatabaseError:
+                logging.warning("Database check at start-up skipped: %s", exc)
         last_commit = time.monotonic()
         next_retention = time.monotonic() + 60
         # keep going after stop() until the queue is empty, so nothing already handed over is lost
@@ -353,6 +364,18 @@ class Storage:
         with self._session() as conn:
             return [dict(row) for row in conn.execute(sql, args)]
 
+    def event_days(self, t0, t1):
+        """{"YYYY-MM-DD": {kind: count}} of events started in [t0, t1), grouped by the
+        Pi's local date (SQLite "localtime" = the same timezone as /api/day's days).
+        Used by the Playback calendar to mark days that had events."""
+        days = {}
+        with self._session() as conn:
+            rows = conn.execute("SELECT date(t_start, 'unixepoch', 'localtime'), kind, COUNT(*) FROM events"
+                                " WHERE t_start >= ? AND t_start < ? GROUP BY 1, 2", (t0, t1))
+            for day, kind, count in rows:
+                days.setdefault(day, {})[kind] = count
+        return days
+
     def get_event(self, event_id):
         """One event as a dict, or None."""
         with self._session() as conn:
@@ -393,15 +416,44 @@ class Storage:
 
     def overview(self, t0, t1, bucket_s):
         """Min/max L-N RMS, mean frequency, max N-G per bucket (for the day timeline).
-        Uses only the per-chunk columns (no blobs), so a whole day is one quick query.
+        Uses only the per-chunk columns (no blobs), so this is quick even for a whole day.
         Rows are grouped by bucket number (seconds since t0 // bucket_s); each row starts
-        with the time of the bucket's first chunk. Buckets with no recording are absent."""
+        with the time of the bucket's first chunk. Buckets with no recording are absent.
+        Read one hour at a time: if part of the database file is damaged, only the hours
+        stored there are missing (and reported via self.damaged) instead of the whole day."""
+        rows = []
+        step = max(1, round(3600.0 / bucket_s)) * bucket_s     # about an hour, in whole buckets
         with self._session() as conn:
-            rows = conn.execute(
-                "SELECT MIN(t0), MIN(rms_min), MAX(rms_max), AVG(freq_avg), MAX(ng_max) FROM chunks"
-                " WHERE t0 >= ? AND t0 < ? GROUP BY CAST((t0 - ?) / ? AS INTEGER) ORDER BY 1",
-                (t0, t1, t0, bucket_s))
-            return [list(row) for row in rows]
+            start = t0
+            while start < t1:
+                end = min(t1, start + step)
+                try:
+                    rows += [list(row) for row in conn.execute(
+                        "SELECT MIN(t0), MIN(rms_min), MAX(rms_max), AVG(freq_avg), MAX(ng_max) FROM chunks"
+                        " WHERE t0 >= ? AND t0 < ? GROUP BY CAST((t0 - ?) / ? AS INTEGER) ORDER BY 1",
+                        (start, end, t0, bucket_s))]
+                except sqlite3.DatabaseError as exc:
+                    self.note_damage(exc)
+                start = end
+        return rows
+
+    def note_damage(self, exc):
+        """A read hit a damaged part of the database file: remember it (shown on every
+        page as the Storage error pill) and log it once. exc is the exception, or the
+        text of a failed quick_check. Other database errors (e.g. "database is locked",
+        which is also a DatabaseError) are not damage and are re-raised unchanged."""
+        if isinstance(exc, Exception) and not any(
+                word in str(exc).lower() for word in ("malformed", "corrupt", "not a database")):
+            raise exc
+        if not self.damaged:
+            logging.error("Database read failed: %s", exc)
+        self.damaged = (f"The database file is damaged ({exc}). Recording continues, but some "
+                        "stored data can't be read. See the README section 'Repairing the database'.")
+
+    @property
+    def problem(self):
+        """Write error or damage message for the pages, or None when all is well."""
+        return self.error or self.damaged
 
     def segments(self, t0, t1):
         """Continuous recording between t0 and t1 as contiguous segments + summaries.
@@ -458,4 +510,4 @@ class Storage:
             self._stats_cache = (time.monotonic(), counts)
         disk = shutil.disk_usage(DATA_DIR)
         return {**counts, "disk_free": disk.free, "disk_total": disk.total,
-                "queue": self.queue.qsize(), "dropped": self.dropped, "error": self.error}
+                "queue": self.queue.qsize(), "dropped": self.dropped, "error": self.problem}

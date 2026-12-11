@@ -13,6 +13,7 @@ import logging
 import math
 import re
 import secrets
+import sqlite3
 import time
 from datetime import datetime, timedelta
 
@@ -217,6 +218,17 @@ def create_app(ctx):
         -> 400 with its message."""
         return reply({"error": str(exc)}, 400)
 
+    @app.errorhandler(sqlite3.DatabaseError)
+    def database_damaged(exc):
+        """A read hit a damaged part of the database file: 500 with a plain message,
+        and the Storage error pill on every page from then on (storage.note_damage)."""
+        try:
+            storage.note_damage(exc)
+        except sqlite3.DatabaseError:
+            logging.exception("Database error")         # not damage, e.g. "database is locked"
+            return reply({"error": f"Database error: {exc}"}, 500)
+        return reply({"error": storage.damaged}, 500)
+
     # ---------------------------------------------------------------- pages
     # One URL per HTML page. "page=page" freezes each loop value in its own lambda
     # (otherwise every route would serve the last page); the endpoint names must be unique.
@@ -233,12 +245,13 @@ def create_app(ctx):
     @app.get("/api/live")
     def live():
         """Polled by the Dashboard, Wall and Playback: present readings, status, active
-        events and today's counts (processor.live()), plus the Pi's UTC offset, any
-        storage error and the settings the pages display."""
+        events and today's counts (processor.live()), plus the Pi's clock ("now", which
+        the pages compare with the computer's clock) and UTC offset, any storage error
+        and the settings the pages display."""
         cfg = settings.snapshot()
         data = processor.live()
         data.update(
-            tz_offset_s=tz_offset_s(), storage_error=storage.error,
+            now=time.time(), tz_offset_s=tz_offset_s(), storage_error=storage.problem,
             settings={k: cfg[k] for k in ("site_name", "nominal_v", "nominal_hz", "sag_pct", "swell_pct",
                                           "interruption_pct", "spike_pct", "thd_pct")},
         )
@@ -346,13 +359,26 @@ def create_app(ctx):
     # ---------------------------------------------------------------- continuous recording
     @app.get("/api/day")
     def day():
-        """Playback day timeline for ?date=YYYY-MM-DD (Pi local day): 1-minute buckets
-        from storage.overview() and that day's events (up to 2000)."""
+        """Playback day timeline for ?date=YYYY-MM-DD (Pi local day): buckets from
+        storage.overview() and that day's events (up to 2000). Normally 1-minute buckets
+        for the whole day; a zoomed-in timeline sends &from=&to= (epoch s, within the
+        day) and a smaller &bucket= (seconds, 1..3600) to get more detail."""
         date = datetime.strptime(request.args.get("date", ""), "%Y-%m-%d")
         t0 = date.timestamp()
         t1 = (date + timedelta(days=1)).timestamp()
-        return reply({"t0": t0, "t1": t1, "buckets": storage.overview(t0, t1, 60.0),
+        start = max(t0, arg_float("from")) if "from" in request.args else t0
+        end = min(t1, arg_float("to")) if "to" in request.args else t1
+        bucket = min(3600.0, max(1.0, arg_float("bucket"))) if "bucket" in request.args else 60.0
+        return reply({"t0": t0, "t1": t1, "bucket": bucket, "buckets": storage.overview(start, end, bucket),
                       "events": storage.list_events(t0, t1, 2000)})
+
+    @app.get("/api/event-days")
+    def event_days():
+        """Playback calendar for ?month=YYYY-MM (Pi local): {"days": {"YYYY-MM-DD":
+        {kind: count}}} for each day of that month that had events."""
+        first = datetime.strptime(request.args.get("month", ""), "%Y-%m")
+        following = datetime(first.year + first.month // 12, first.month % 12 + 1, 1)
+        return reply({"days": storage.event_days(first.timestamp(), following.timestamp())})
 
     @app.get("/api/range")
     def recording_range():

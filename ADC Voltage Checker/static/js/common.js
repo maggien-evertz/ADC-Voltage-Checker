@@ -38,6 +38,7 @@ PQ.api = async function (path, { method = "GET", body, timeout = 10000 } = {}) {
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), timeout);
 	if (pollStarting) inFlight.add(controller);   // only background polls; never a load or save the user started
+	const sent = Date.now();
 	try {
 		const headers = {};
 		if (method !== "GET") {
@@ -50,6 +51,9 @@ PQ.api = async function (path, { method = "GET", body, timeout = 10000 } = {}) {
 		});
 		const data = await response.json().catch(() => ({}));   // non-JSON reply (e.g. proxy error page) -> {}
 		if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+		// /api/live and /api/system include the Pi's clock: note how far it is from this computer's
+		if (typeof data.tz_offset_s === "number") PQ.tzOffset = data.tz_offset_s;
+		if (typeof data.now === "number" && method === "GET") PQ.noteClock(data.now, (sent + Date.now()) / 2000);
 		return data;
 	} catch (err) {
 		if (controller.signal.reason === "wake") {          // cancelled by the wake-up below, not the Pi's fault
@@ -241,9 +245,69 @@ PQ.header = function () {
 	const here = location.pathname.replace(/\/$/, "") || "/";
 	document.querySelectorAll(".nav a").forEach((a) => a.classList.toggle("on", a.getAttribute("href") === here));
 	const clock = document.getElementById("clock");
-	// The browser's own clock shown in Pi time (no request to the Pi), updated twice a second.
-	if (clock) setInterval(() => { clock.textContent = PQ.fmtTime(Date.now() / 1000); }, 500);
+	// The Pi's clock (this computer's clock + the measured difference, so no request each
+	// time), in Pi local time, updated twice a second.
+	if (clock) setInterval(() => { clock.textContent = PQ.fmtTime(PQ.piNow()); }, 500);
 };
+
+// ---------------------------------------------------------------- Pi clock check
+// Every recording and event is stamped with the Pi's clock. Without internet the Pi can't
+// sync it, and a Pi without a charged RTC battery restarts with an old time, so its
+// recordings get filed under the wrong day. Each /api/live or /api/system reply carries
+// the Pi's time ("now"); if it differs from this computer's by more than CLOCK_WARN_S,
+// a red bar under the header says so and offers to set the Pi to this computer's time.
+const CLOCK_WARN_S = 120;
+PQ.clockSkew = 0;                       // Pi clock minus this computer's clock, seconds
+/** The Pi's current time (epoch s), estimated without asking the Pi. */
+PQ.piNow = () => Date.now() / 1000 + PQ.clockSkew;
+
+/** Record the Pi's time from a reply (piTime) against this computer's time at the
+    middle of the request (localTime), and show or hide the warning bar. */
+PQ.noteClock = function (piTime, localTime) {
+	PQ.clockSkew = piTime - localTime;
+	let bar = document.getElementById("clock-warn");
+	if (Math.abs(PQ.clockSkew) <= CLOCK_WARN_S) {
+		if (bar) bar.hidden = true;
+		return;
+	}
+	if (!bar) {
+		bar = document.createElement("div");
+		bar.id = "clock-warn";
+		bar.className = "clock-warn";
+		bar.innerHTML = `<span class="text"></span>
+			<button class="btn sm" type="button">Set the Pi's clock to this computer's time</button>`;
+		bar.querySelector("button").onclick = setPiClock;
+		const top = document.querySelector(".topbar");
+		if (top) top.after(bar); else document.body.prepend(bar);
+	}
+	bar.hidden = false;
+	bar.querySelector(".text").textContent = `⚠ The Pi's clock is ${fmtSpan(Math.abs(PQ.clockSkew))} `
+		+ `${PQ.clockSkew < 0 ? "behind" : "ahead of"} this computer (Pi: ${PQ.fmtDateTime(PQ.piNow())}). `
+		+ "New recordings and events are stamped with the Pi's time, so they appear under that date.";
+};
+
+/** Length of time as "3 d 23 h", "5 h 12 min" or "7 min". */
+function fmtSpan(s) {
+	const min = Math.round(s / 60);       // whole minutes first, so 3 d 22 h 59.9 min reads 3 d 23 h
+	const d = Math.floor(min / 1440), h = Math.floor((min % 1440) / 60), m = min % 60;
+	return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min`;
+}
+
+/** Warning bar button: after a confirm, POST /api/clock/manual with this computer's
+    time written in the Pi's local time (the same request as Settings -> Set manually). */
+async function setPiClock() {
+	const now = Date.now() / 1000;
+	const local = `${PQ.fmtDate(now)}T${PQ.fmtTime(now)}`;
+	if (!confirm(`Set the Pi's clock to ${local.replace("T", " ")} (this computer's time)?\n\n`
+		+ "Recording carries on; from then on it is stamped with the new time. "
+		+ "What was already recorded keeps the time it was stamped with.")) return;
+	try {
+		await PQ.api("/api/clock/manual", { method: "POST", body: { confirmed: true, local_datetime: local } });
+		PQ.toast("Setting the Pi's clock... the bar goes away once it's done");
+	} catch (err) {
+		PQ.toast(err.message, false);
+	}
+}
 
 /** Status pills from a /api/live reply (the Settings page passes the "live" part of
     /api/system, which has the same fields except storage_error). */
